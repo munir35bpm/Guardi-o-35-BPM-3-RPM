@@ -1,5 +1,6 @@
 import express from 'express';
 import path from 'path';
+import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import { db } from './src/backend/db.js';
@@ -7,6 +8,7 @@ import { analyzeCrimeIntelligenceLocally } from './src/utils/intelligenceEngine.
 import { analyzeFacialRecognitionLocally } from './src/utils/facialForensicsEngine.js';
 import {
   ensureServerDataLoaded,
+  loadDatabaseFromDiskCache,
   saveDatabaseToDiskCache,
   syncServerWithFirestore,
   loadRegistrosDestaqueFromDisk,
@@ -84,19 +86,91 @@ function getGeminiClient(): GoogleGenAI {
   return aiClient;
 }
 
+function sendJsonCompressed(req: express.Request, res: express.Response, payload: any): void {
+  const json = JSON.stringify(payload);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  if (acceptEncoding.includes('gzip') && json.length > 4096) {
+    zlib.gzip(Buffer.from(json, 'utf-8'), (err, compressed) => {
+      if (err) {
+        res.send(json);
+        return;
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.send(compressed);
+    });
+    return;
+  }
+  res.send(json);
+}
+
+function compactInfratorForList(i: any) {
+  const fisicas = db.caracteristicas_fisicas.find((cf) => cf.infrator_id === i.id) || i.fisicas;
+  const { ocorrencias: _omitEmbeddedOcs, ...rest } = i;
+  const compactGallery = Array.isArray(i.galeria_fotos)
+    ? i.galeria_fotos.map((g: any) =>
+        g && i.foto_url && g.url === i.foto_url
+          ? { ...g, url: '__PRIMARY_PHOTO__' }
+          : g
+      )
+    : [];
+  return {
+    ...rest,
+    galeria_fotos: compactGallery,
+    fisicas,
+  };
+}
+
 // ==========================================
 // REST API ENDPOINTS
 // ==========================================
+
+// 0. Atomic Bootstrap Endpoint (single fast compressed request for initial hydration)
+app.get('/api/bootstrap', async (req, res) => {
+  try {
+    await ensureServerDataLoaded();
+    const infratores = db.infratores.map(compactInfratorForList);
+    const ocorrencias = db.ocorrencias_criminais.map((oc) => {
+      const links = db.infrator_ocorrencia.filter((io) => io.ocorrencia_id === oc.id);
+      const envolvidos = links.map((l) => {
+        const inf = db.infratores.find((i) => i.id === l.infrator_id);
+        return {
+          id: l.infrator_id,
+          nome: inf?.nome_completo,
+          vulgo: inf?.vulgo,
+          papel: l.papel_no_crime,
+        };
+      });
+      return { ...oc, envolvidos };
+    });
+    const enderecos = db.enderecos_atuacao.map((e) => {
+      const inf = db.infratores.find((i) => i.id === e.infrator_id);
+      return {
+        ...e,
+        infrator_nome: inf?.nome_completo,
+        infrator_vulgo: inf?.vulgo,
+      };
+    });
+    sendJsonCompressed(req, res, {
+      infratores,
+      ocorrencias,
+      enderecos,
+      infrator_ocorrencia: db.infrator_ocorrencia || [],
+      gang_areas: db.gang_areas || [],
+      orcrim_organogramas: db.orcrim_organogramas || [],
+    });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
 
 // 1. Infratores (Suspects) CRUD
 app.get('/api/infratores', async (req, res) => {
   try {
     await ensureServerDataLoaded();
-    const list = db.infratores.map(i => {
-      const fisicas = db.caracteristicas_fisicas.find(cf => cf.infrator_id === i.id);
-      return { ...i, fisicas };
-    });
-    res.json(list);
+    const list = db.infratores.map(compactInfratorForList);
+    sendJsonCompressed(req, res, list);
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -2930,11 +3004,8 @@ app.post('/api/sheets-config', (req, res) => {
 // VITE CLIENT MIDDLEWARE & ROUTING INTEGRATION
 // ==========================================
 async function startServer() {
-  try {
-    await syncServerWithFirestore();
-  } catch (err) {
-    console.warn('Falha na sincronização inicial do Firestore no boot do servidor:', err);
-  }
+  // Instant synchronous hydration from disk cache / bundled snapshot BEFORE opening port
+  loadDatabaseFromDiskCache();
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -2952,6 +3023,10 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`CrimIntel-Geo Backend Server running on http://0.0.0.0:${PORT}`);
+    // Non-blocking background sync with Firestore (never delays server readiness)
+    syncServerWithFirestore().catch((err) => {
+      console.warn('Falha na sincronização inicial do Firestore em segundo plano:', err);
+    });
   });
 }
 

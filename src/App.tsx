@@ -154,6 +154,7 @@ export default function App() {
   const [totalSuspects, setTotalSuspects] = useState(0);
   const [activeWarrants, setActiveWarrants] = useState(0);
   const [totalIncidents, setTotalIncidents] = useState(0);
+  const [isLoadingTelemetry, setIsLoadingTelemetry] = useState(true);
 
   // Module A (AI Narrative Parser & Facial Recognition) states
   const [aiMode, setAiMode] = useState<'narrative' | 'facial'>('narrative');
@@ -615,81 +616,178 @@ export default function App() {
     setTotalIncidents(listO.length);
   };
 
-  const fetchTelemetry = async () => {
-    loadGangAreasState();
-    try {
-      const [resS, resO, resA, resLinks] = await Promise.all([
-        fetch('/api/infratores').catch(() => null),
-        fetch('/api/ocorrencias').catch(() => null),
-        fetch('/api/enderecos').catch(() => null),
-        fetch('/api/infrator-ocorrencias').catch(() => null),
-      ]);
-
-      if (resS && resO && resA && resS.ok && resO.ok && resA.ok) {
-        const listS = await resS.json();
-        const listO = await resO.json();
-        const listA = await resA.json();
-        const listLinks = resLinks && resLinks.ok ? await resLinks.json().catch(() => []) : [];
-
-        if (Array.isArray(listS) && listS.length > 0) {
-          db.infratores = listS;
-          const fisicasList = listS
-            .filter((i: any) => i && i.fisicas)
-            .map((i: any) => i.fisicas);
-          if (fisicasList.length > 0) {
-            db.caracteristicas_fisicas = fisicasList;
-          }
-
-          const { unique: uniqueA } = deduplicateAddresses(Array.isArray(listA) ? listA : []);
-          db.enderecos_atuacao = uniqueA;
-          db.ocorrencias_criminais = Array.isArray(listO) ? listO : [];
-
-          if (Array.isArray(listLinks) && listLinks.length > 0) {
-            db.infrator_ocorrencia = listLinks;
-          } else if (Array.isArray(listO)) {
-            const reconstructed: any[] = [];
-            for (const oc of listO) {
-              if (Array.isArray(oc?.envolvidos)) {
-                for (const env of oc.envolvidos) {
-                  if (env?.id && oc.id) {
-                    reconstructed.push({
-                      infrator_id: env.id,
-                      ocorrencia_id: oc.id,
-                      papel_no_crime: env.papel || 'Autor',
-                    });
-                  }
-                }
-              }
-            }
-            if (reconstructed.length > 0) {
-              db.infrator_ocorrencia = reconstructed;
-            }
-          }
-
-          setSuspects([...listS]);
-          setOccurrences([...db.ocorrencias_criminais]);
-          setAddresses([...uniqueA]);
-
-          setTotalSuspects(listS.length);
-          setActiveWarrants(listS.filter((s: any) => s.status_mandado_prisao).length);
-          setTotalIncidents(db.ocorrencias_criminais.length);
-          return;
-        }
+  const hydrateCompactInfratores = (list: any[]) => {
+    return list.map((inf: any) => {
+      if (!inf) return inf;
+      if (Array.isArray(inf.galeria_fotos) && inf.foto_url) {
+        return {
+          ...inf,
+          galeria_fotos: inf.galeria_fotos.map((g: any) =>
+            g && g.url === '__PRIMARY_PHOTO__' ? { ...g, url: inf.foto_url } : g
+          ),
+        };
       }
-    } catch (err) {
-      console.warn('API backend indisponível, inicializando dados locais de inteligência:', err);
+      return inf;
+    });
+  };
+
+  const applyHydratedTelemetry = (
+    rawListS: any[],
+    rawListO: any[],
+    rawListA: any[],
+    rawListLinks: any[],
+    rawGangAreas?: any[],
+    rawOrcrim?: any[]
+  ) => {
+    const listS = hydrateCompactInfratores(rawListS);
+    db.infratores = listS;
+    const fisicasList = listS
+      .filter((i: any) => i && i.fisicas)
+      .map((i: any) => i.fisicas);
+    if (fisicasList.length > 0) {
+      db.caracteristicas_fisicas = fisicasList;
     }
 
-    // Static fallback for client-side execution / in-memory database
-    syncStateFromDatabase();
+    const { unique: uniqueA } = deduplicateAddresses(Array.isArray(rawListA) ? rawListA : []);
+    if (uniqueA.length > 0 || db.enderecos_atuacao.length === 0) {
+      db.enderecos_atuacao = uniqueA;
+    }
+    if (Array.isArray(rawListO) && (rawListO.length > 0 || db.ocorrencias_criminais.length === 0)) {
+      db.ocorrencias_criminais = rawListO;
+    }
+
+    if (Array.isArray(rawListLinks) && rawListLinks.length > 0) {
+      db.infrator_ocorrencia = rawListLinks;
+    } else if (Array.isArray(rawListO) && rawListO.length > 0) {
+      const reconstructed: any[] = [];
+      for (const oc of rawListO) {
+        if (Array.isArray(oc?.envolvidos)) {
+          for (const env of oc.envolvidos) {
+            if (env?.id && oc.id) {
+              reconstructed.push({
+                infrator_id: env.id,
+                ocorrencia_id: oc.id,
+                papel_no_crime: env.papel || 'Autor',
+              });
+            }
+          }
+        }
+      }
+      if (reconstructed.length > 0) {
+        db.infrator_ocorrencia = reconstructed;
+      }
+    }
+
+    if (Array.isArray(rawGangAreas) && rawGangAreas.length > 0) {
+      db.gang_areas = rawGangAreas;
+      setGangAreas([...rawGangAreas]);
+    }
+    if (Array.isArray(rawOrcrim) && rawOrcrim.length > 0) {
+      db.orcrim_organogramas = rawOrcrim;
+    }
+
+    setSuspects([...listS]);
+    setOccurrences([...db.ocorrencias_criminais]);
+    setAddresses([...db.enderecos_atuacao]);
+
+    setTotalSuspects(listS.length);
+    setActiveWarrants(listS.filter((s: any) => s.status_mandado_prisao).length);
+    setTotalIncidents(db.ocorrencias_criminais.length);
+  };
+
+  const fetchTelemetry = async (retryAttempt = 0) => {
+    setIsLoadingTelemetry(true);
+    try {
+      // 1. Primary fast atomic bootstrap request (gzip-compressed, deduplicated photos)
+      try {
+        const resBoot = await fetch('/api/bootstrap', { cache: 'no-store' }).catch(() => null);
+        if (resBoot && resBoot.ok) {
+          const ct = resBoot.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const boot = await resBoot.json();
+            if (boot && Array.isArray(boot.infratores) && boot.infratores.length > 0) {
+              applyHydratedTelemetry(
+                boot.infratores,
+                boot.ocorrencias || [],
+                boot.enderecos || [],
+                boot.infrator_ocorrencia || [],
+                boot.gang_areas,
+                boot.orcrim_organogramas
+              );
+              setIsLoadingTelemetry(false);
+              return;
+            }
+          }
+        }
+      } catch (bootErr) {
+        console.warn('Bootstrap request failed, falling back to individual endpoints:', bootErr);
+      }
+
+      // 2. Fallback: fetch individual endpoints independently (never discard suspects if another fails)
+      loadGangAreasState();
+      const [resS, resO, resA, resLinks] = await Promise.all([
+        fetch('/api/infratores', { cache: 'no-store' }).catch(() => null),
+        fetch('/api/ocorrencias', { cache: 'no-store' }).catch(() => null),
+        fetch('/api/enderecos', { cache: 'no-store' }).catch(() => null),
+        fetch('/api/infrator-ocorrencias', { cache: 'no-store' }).catch(() => null),
+      ]);
+
+      const listS = resS && resS.ok ? await resS.json().catch(() => null) : null;
+      const listO = resO && resO.ok ? await resO.json().catch(() => []) : [];
+      const listA = resA && resA.ok ? await resA.json().catch(() => []) : [];
+      const listLinks = resLinks && resLinks.ok ? await resLinks.json().catch(() => []) : [];
+
+      if (Array.isArray(listS) && listS.length > 0) {
+        applyHydratedTelemetry(listS, listO, listA, listLinks);
+        setIsLoadingTelemetry(false);
+        return;
+      }
+    } catch (err) {
+      console.warn('API backend indisponível nesta tentativa, aguardando nova tentativa:', err);
+    }
+
+    // Sync any local in-memory state if already hydrated
+    if (db.infratores.length > 0) {
+      syncStateFromDatabase();
+      setIsLoadingTelemetry(false);
+      return;
+    }
+
+    // Automatic retry with backoff so server cold-start / proxy warm-up never leaves the UI stuck at 0
+    const retryDelays = [700, 1500, 3000, 5000, 8000];
+    if (retryAttempt < retryDelays.length) {
+      const delay = retryDelays[retryAttempt];
+      setTimeout(() => {
+        if (db.infratores.length === 0) {
+          fetchTelemetry(retryAttempt + 1);
+        }
+      }, delay);
+    } else {
+      syncStateFromDatabase();
+      setIsLoadingTelemetry(false);
+    }
   };
 
   useEffect(() => {
-    fetchTelemetry();
+    fetchTelemetry(0);
     initFirebaseSync(() => {
       syncStateFromDatabase();
     });
+
+    const handleOnline = () => {
+      if (db.infratores.length === 0) {
+        fetchTelemetry(0);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
   }, []);
+
+  useEffect(() => {
+    if (suspects.length === 0 && !isLoadingTelemetry) {
+      fetchTelemetry(0);
+    }
+  }, [activeTab]);
 
   // Module A trigger
   const handleParseReport = async () => {
@@ -6032,6 +6130,36 @@ export default function App() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-zinc-850 bg-[#0F0F12]/60">
+                        {filteredSuspects.length === 0 && (
+                          <tr>
+                            <td colSpan={7} className="p-8 text-center text-zinc-400">
+                              {isLoadingTelemetry ? (
+                                <div className="flex items-center justify-center gap-2 text-amber-400">
+                                  <RefreshCw className="w-4 h-4 animate-spin" />
+                                  <span>Carregando base de investigados do 35º BPM...</span>
+                                </div>
+                              ) : (
+                                <div className="flex flex-col items-center gap-2">
+                                  <span>
+                                    {suspectSearchQuery
+                                      ? 'Nenhum infrator encontrado para o filtro informado.'
+                                      : 'Nenhum infrator carregado no momento.'}
+                                  </span>
+                                  {!suspectSearchQuery && (
+                                    <button
+                                      type="button"
+                                      onClick={() => fetchTelemetry(0)}
+                                      className="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/50 text-amber-300 rounded text-[11px] font-bold uppercase flex items-center gap-1.5 cursor-pointer"
+                                    >
+                                      <RefreshCw className="w-3.5 h-3.5" />
+                                      Recarregar Base de Investigados
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        )}
                         {filteredSuspects.map((s) => {
                           const situacao = s.situacao_atual || (s.status_mandado_prisao ? 'FORAGIDO' : 'EM_LIBERDADE');
                           return (
