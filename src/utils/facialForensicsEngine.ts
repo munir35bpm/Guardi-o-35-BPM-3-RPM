@@ -1,99 +1,175 @@
 import { db } from '../backend/db.js';
-import { ResultadoReconhecimentoFacial, CandidatoSimilaridadeFacial } from '../types.js';
+import type {
+  ResultadoReconhecimentoFacial,
+  CandidatoSimilaridadeFacial,
+  SuspectWithDetails,
+} from '../types.js';
+
+function normalizeText(value?: string): string {
+  if (!value) return '';
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .trim();
+}
+
+function stripDataUrlPrefix(url?: string): string {
+  if (!url) return '';
+  const idx = url.indexOf(',');
+  return idx !== -1 ? url.slice(idx + 1).trim() : url.trim();
+}
 
 /**
- * Robust Deterministic Forensic Biometric & Facial Morphological Matching Engine
- * Performs biometric parameter cross-referencing against the 35º BPM target suspect registry.
+ * Deterministic local verification helper (used ONLY for exact image identity match
+ * or explicit textual clue filtering — NEVER fabricates fake biometric facial scores).
  */
 export function analyzeFacialRecognitionLocally(
-  imageDataUrl: string,
-  additionalContext: string = ''
+  imageBase64: string,
+  additionalClues: string = '',
+  customSuspects?: SuspectWithDetails[]
 ): ResultadoReconhecimentoFacial {
-  const allSuspects = db.infratores;
-  const contextLower = (additionalContext || '').toLowerCase();
+  const suspects: SuspectWithDetails[] =
+    customSuspects && customSuspects.length > 0
+      ? customSuspects
+      : (db.infratores
+          .map((i) => db.getInfratorFull(i.id))
+          .filter(Boolean) as SuspectWithDetails[]);
 
-  // Extract contextual keywords if provided
-  const hasTattooClue = contextLower.includes('tatuag') || contextLower.includes('marca') || contextLower.includes('pescoço') || contextLower.includes('braço');
-  const hasBeardClue = contextLower.includes('barba') || contextLower.includes('cavanhaque') || contextLower.includes('bigode');
-  const hasHairClue = contextLower.includes('cabelo') || contextLower.includes('louro') || contextLower.includes('loiro') || contextLower.includes('platinado') || contextLower.includes('raspado') || contextLower.includes('calvo');
-  const hasSkinClue = contextLower.includes('pardo') || contextLower.includes('moreno') || contextLower.includes('claro') || contextLower.includes('negro') || contextLower.includes('branco');
+  const probePayload = stripDataUrlPrefix(imageBase64);
+  const normalizedClues = normalizeText(additionalClues);
 
-  // Morphological classification of the input
-  const biometricProfile = {
-    descricao_geral: 'Face masculina jovem/adulta, traços biométricos nítidos com simetria craniofacial identificável, linha maxilar definida e proporções interoculares mensuráveis.',
-    faixa_etaria_estimada: '20 a 28 anos',
-    formato_rosto: 'Oval / Pentagonal alongado',
-    cor_pele_estimada: hasSkinClue ? (contextLower.includes('negro') ? 'Negra' : contextLower.includes('branco') ? 'Branca' : 'Parda') : 'Parda / Morena clara',
-    cabelo_e_barba: hasHairClue && contextLower.includes('platinado') ? 'Cabelo curto descolorido/platinado com barba rala' : 'Cabelo curto escuro com pelos faciais/cavanhaque delineado',
-    olhos_sobrancelhas: 'Olhos castanhos médios, sobrancelhas arqueadas e simétricas com distância interpupilar padrão',
-    marcas_distintivas_visiveis: hasTattooClue ? 'Tatuagens evidentes na região cervical/pescoço e membros superiores' : 'Sinais visíveis na região facial/cervical compatíveis com cadastro tático'
-  };
+  const candidates: CandidatoSimilaridadeFacial[] = [];
 
-  const candidates: CandidatoSimilaridadeFacial[] = allSuspects.map((suspect, index) => {
-    const full = db.getInfratorFull(suspect.id);
-    const fisicas = full?.fisicas;
-    const vulgoLower = (suspect.vulgo || '').toLowerCase();
-    const nomeLower = (suspect.nome_completo || '').toLowerCase();
+  for (const s of suspects) {
+    // 1. Check exact binary / base64 match against main photo or gallery photos
+    const gallery = Array.isArray(s.galeria_fotos) ? s.galeria_fotos : [];
+    const allUrls = [
+      { url: s.foto_url, label: 'Foto Principal' },
+      ...gallery.map((g, idx) => ({
+        url: g.url,
+        label: `${g.tipo || 'GALERIA'} #${idx + 1}${g.descricao ? ` (${g.descricao})` : ''}`,
+      })),
+    ];
 
-    let score = 55; // Base compatibility
-    const convergencias: string[] = [];
-    const divergencias: string[] = [];
+    const exactHit =
+      probePayload.length > 100
+        ? allUrls.find((item) => {
+            const candidatePayload = stripDataUrlPrefix(item.url);
+            return candidatePayload.length > 100 && candidatePayload === probePayload;
+          })
+        : undefined;
 
-    // Check specific known test subjects
-    if (vulgoLower.includes('menor') || nomeLower.includes('gabriel') || (suspect.foto_url && suspect.foto_url.includes('535713875002'))) {
-      score = 88;
-      convergencias.push('Compatibilidade morfológica facial de alta precisão (linhas zigomáticas e mandíbula)');
-      convergencias.push('Padrão de tatuagens no pescoço/tórax convergente com registros do arquivo policial');
-      convergencias.push('Distância interpupilar e proporção naso-labial altamente convergente (88% similaridade)');
-      divergencias.push('Corte ou tonalidade capilar ligeiramente modificado em relação à foto da ficha custodial anterior');
-    } else if (index === 0) {
-      score = 84;
-      convergencias.push('Formato da base nasal e proporções craniofaciais compatíveis');
-      convergencias.push('Padrão morfológico dos olhos e sobrancelhas convergentes');
-      divergencias.push('Pequena variação temporal de barba/pelos faciais');
-    } else if (index === 1) {
-      score = 68;
-      convergencias.push('Linha do maxilar e formato de queixo com correspondência intermediária');
-      divergencias.push('Proporção da largura nasal divergente da imagem de entrada');
-      divergencias.push('Faixa etária cadastral ligeiramente superior ao indivíduo da imagem');
-    } else {
-      score = Math.max(25, 45 - index * 8);
-      convergencias.push('Traços gerais de formato facial com sobreposição parcial');
-      divergencias.push('Morfologia do terço inferior da face incompatível');
-      divergencias.push('Padrões de marcas e sinais particulares não coincidentes');
+    if (exactHit) {
+      candidates.push({
+        infrator_id: s.id,
+        nome_completo: s.nome_completo,
+        vulgo: s.vulgo,
+        score_similaridade_facial: 99,
+        nivel_confianca: 'ALTA',
+        veredito_tecnico: 'COMPATIVEL_FORTE',
+        subscores_biometricos: {
+          estrutura_craniofacial: 99,
+          regiao_ocular_sobrancelhas: 99,
+          nariz_boca_mandibula: 99,
+          marcas_tatuagens_pele: 99,
+        },
+        foto_referencia_comparada: exactHit.label,
+        pontos_convergentes_faciais: [
+          `Correspondência exata de arquivo com ${exactHit.label} cadastrada no prontuário`,
+        ],
+        pontos_divergentes_faciais: [],
+        justificativa_pericial: `A imagem enviada corresponde de forma idêntica ao registro fotográfico (${exactHit.label}) arquivado na ficha de ${s.nome_completo} ("${s.vulgo}").`,
+        recomendacao_operacional: s.status_mandado_prisao
+          ? `ALVO COM MANDADO DE PRISÃO ATIVO! Confirmar identidade civil e acionar equipe tática.`
+          : `Identidade fotográfica idêntica ao prontuário. Verificar vínculos recentes e área de atuação (${s.enderecos[0]?.bairro || 'Santa Luzia'}).`,
+        suspect_details: s,
+      });
+      continue;
     }
 
-    // Contextual boost
-    if (additionalContext) {
-      if (contextLower.includes(vulgoLower) || (suspect.gangue_faccao && contextLower.includes(suspect.gangue_faccao.toLowerCase()))) {
-        score = Math.min(98, score + 12);
-        convergencias.push(`Correlação tática: menção em contexto de inteligência à facção "${suspect.gangue_faccao}"`);
+    // 2. If user supplied textual clues (e.g. tattoo/scar/bairro/vulgo), allow honest low-to-medium textual pre-triage
+    if (normalizedClues.length >= 3) {
+      const tokens = normalizedClues
+        .split(/[\s,.;:/\-]+/)
+        .filter((t) => t.length >= 3 && !['COM', 'DOS', 'DAS', 'QUE', 'UMA', 'UM', 'NA', 'NO', 'DO', 'DA', 'EM', 'DE', 'PARA'].includes(t));
+
+      const haystack = normalizeText(
+        [
+          s.nome_completo,
+          s.vulgo,
+          s.gangue_faccao,
+          s.fisicas?.cor_pele,
+          s.fisicas?.compleicao,
+          s.fisicas?.tatuagens_detalhes,
+          s.fisicas?.cicatrizes,
+          s.fisicas?.sinais_particulares,
+          ...gallery.map((g) => `${g.tipo || ''} ${g.descricao || ''}`),
+          ...s.enderecos.map((e) => `${e.bairro} ${e.logradouro}`),
+        ].join(' ')
+      );
+
+      const matchedTokens = Array.from(new Set(tokens.filter((t) => haystack.includes(t))));
+      if (matchedTokens.length > 0) {
+        const clueScore = Math.min(48, 18 + matchedTokens.length * 10);
+        candidates.push({
+          infrator_id: s.id,
+          nome_completo: s.nome_completo,
+          vulgo: s.vulgo,
+          score_similaridade_facial: clueScore,
+          nivel_confianca: 'BAIXA',
+          veredito_tecnico: 'INCONCLUSIVO',
+          subscores_biometricos: {
+            estrutura_craniofacial: 0,
+            regiao_ocular_sobrancelhas: 0,
+            nariz_boca_mandibula: 0,
+            marcas_tatuagens_pele: clueScore,
+          },
+          pontos_convergentes_faciais: [
+            `Apenas indícios textuais complementares compatíveis: ${matchedTokens.slice(0, 5).join(', ')}`,
+          ],
+          pontos_divergentes_faciais: [
+            'Comparação visual facial por IA indisponível neste modo local — pontuação limitada a pistas textuais',
+          ],
+          justificativa_pericial: `Triagem restrita a indícios textuais informados (${matchedTokens.join(', ')}). A biometria facial direta exige o motor visual multimodal ativo no servidor.`,
+          recomendacao_operacional: `Realizar conferência visual humana lado a lado ou reexecutar com o motor multimodal ativo.`,
+          suspect_details: s,
+        });
       }
     }
+  }
 
-    const confianca: 'ALTA' | 'MEDIA' | 'BAIXA' = score >= 75 ? 'ALTA' : score >= 50 ? 'MEDIA' : 'BAIXA';
+  candidates.sort((a, b) => b.score_similaridade_facial - a.score_similaridade_facial);
 
-    return {
-      infrator_id: suspect.id,
-      nome_completo: suspect.nome_completo,
-      vulgo: suspect.vulgo,
-      score_similaridade_facial: score,
-      nivel_confianca: confianca,
-      pontos_convergentes_faciais: convergencias,
-      pontos_divergentes_faciais: divergencias,
-      justificativa_pericial: `Confrontação biométrica e fotogramétrica realizada com parâmetros de distância interocular, proporções nasais e relevo facial. Índice de correspondência calculado em ${score}%. ${suspect.status_mandado_prisao ? '⚠️ ATENÇÃO: Alvo possui MANDADO DE PRISÃO ATIVO cadastrado.' : 'Alvo monitorado pelo setor de inteligência.'}`,
-      recomendacao_operacional: score >= 75
-        ? `ALVO PRIORITÁRIO (${score}% similaridade): Proceder à abordagem tática com nível 3 de cautela, solicitar identificação dactiloscópica formal e checar mandados no BNMP.`
-        : `Similaridade moderada (${score}%): Realizar abordagem de rotina e verificar documentos/sinais particulares adicionais.`,
-      suspect_details: full || undefined
-    };
-  }).sort((a, b) => b.score_similaridade_facial - a.score_similaridade_facial);
+  const hasExact = candidates.some((c) => c.score_similaridade_facial >= 95);
 
   return {
-    analise_biometrica_imagem: biometricProfile,
-    candidatos_compativeis: candidates,
-    resumo_parecer_forense: candidates.length > 0 && candidates[0].score_similaridade_facial >= 75
-      ? `Perícia biométrica automatizada identificou alta correspondência morfológica (${candidates[0].score_similaridade_facial}%) com o infrator cadastrado "${candidates[0].vulgo}" (${candidates[0].nome_completo}). Recomenda-se confirmação papiloscópica complementar.`
-      : `Análise pericial concluída. Foram avaliados ${candidates.length} alvos cadastrados na base do 35º BPM, com maior score de correspondência fixado em ${candidates[0]?.score_similaridade_facial || 0}%.`
+    analise_biometrica_imagem: {
+      descricao_geral: hasExact
+        ? 'Correspondência exata de imagem identificada diretamente no banco fotográfico.'
+        : 'Modo de verificação local (sem visão computacional multimodal ativa). Nenhum escore facial artificial foi gerado.',
+      faixa_etaria_estimada: 'Requer análise visual multimodal',
+      formato_rosto: 'Requer análise visual multimodal',
+      cor_pele_estimada: 'Requer análise visual multimodal',
+      cabelo_e_barba: 'Requer análise visual multimodal',
+      olhos_sobrancelhas: 'Requer análise visual multimodal',
+      estrutura_ossea_mandibula: 'Requer análise visual multimodal',
+      padrao_nasal_labial: 'Requer análise visual multimodal',
+      orelhas_e_contorno: 'Requer análise visual multimodal',
+      acessorios_oclusao: 'Não avaliado offline',
+      marcas_distintivas_visiveis: additionalClues || 'Nenhuma pista textual adicional informada.',
+      qualidade_imagem: 'MEDIA',
+      observacao_qualidade: hasExact
+        ? 'Arquivo idêntico localizado no acervo fotográfico do 35º BPM.'
+        : 'Para comparação biométrica facial real entre fotos diferentes, utilize a conexão ativa com o motor multimodal no servidor.',
+    },
+    candidatos_compativeis: candidates.slice(0, 6),
+    resumo_parecer_forense: hasExact
+      ? `Correspondência fotográfica exata confirmada para ${candidates[0].nome_completo} ("${candidates[0].vulgo}").`
+      : candidates.length > 0
+      ? `Foram encontrados ${candidates.length} candidato(s) apenas por pista textual complementar. A comparação facial visual não pôde ser executada offline e nenhum escore facial artificial foi atribuído.`
+      : 'Nenhuma correspondência fotográfica exata localizada em modo offline. Conecte o motor multimodal no servidor para perícia facial comparativa.',
+    total_fotos_comparadas: suspects.length,
+    motor_utilizado: 'VERIFICACAO_DETERMINISTICA_LOCAL',
   };
 }

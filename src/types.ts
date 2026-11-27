@@ -142,11 +142,21 @@ export interface OcorrenciaProcessada {
   };
 }
 
+export interface SubscoresCaracteristicos {
+  fisico_biotipo: number;
+  tatuagens_cicatrizes: number;
+  territorio_rota: number;
+  modus_operandi_reincidencia: number;
+  vinculos_faccao: number;
+}
+
 export interface CruzamentoSuspeito {
   infrator_id: string;
   nome_completo: string;
   vulgo: string;
   score_compatibilidade: number;
+  nivel_compatibilidade?: 'ALTA' | 'MEDIA' | 'BAIXA';
+  subscores_caracteristicos?: SubscoresCaracteristicos;
   fatores_convergentes: string[];
   fatores_divergentes?: string[];
   justificativa_analitica: string;
@@ -159,10 +169,25 @@ export interface AlertaReincidenciaPerimetro {
   observacao: string;
 }
 
+export interface RegistroDestaqueCorrelato {
+  id: string;
+  numero_bo: string;
+  data_fato: string;
+  categoria: string;
+  natureza_original: string;
+  bairro: string;
+  logradouro?: string;
+  envolvidos_raw?: string;
+  motivo_correlacao: string;
+}
+
 export interface IntelligenceAnalysisResult {
   ocorrencia_processada: OcorrenciaProcessada;
   cruzamento_suspeitos: CruzamentoSuspeito[];
   alerta_reincidencia_perimetro: AlertaReincidenciaPerimetro;
+  analise_evidencia_visual?: string;
+  registros_destaque_correlatos?: RegistroDestaqueCorrelato[];
+  motor_utilizado?: 'IA_MULTIMODAL_FORENSE' | 'MOTOR_HEURISTICO_LOCAL';
 }
 
 export type SituacaoPrisional = 'PRESO' | 'FORAGIDO' | 'EM_LIBERDADE' | 'MORTO';
@@ -206,8 +231,27 @@ export interface AnaliseBiometricaImagem {
   cor_pele_estimada: string;
   cabelo_e_barba: string;
   olhos_sobrancelhas?: string;
+  estrutura_ossea_mandibula?: string;
+  padrao_nasal_labial?: string;
+  orelhas_e_contorno?: string;
+  acessorios_oclusao?: string;
   marcas_distintivas_visiveis: string;
+  qualidade_imagem?: 'ALTA' | 'MEDIA' | 'BAIXA';
+  observacao_qualidade?: string;
 }
+
+export interface SubscoresBiometricos {
+  estrutura_craniofacial: number;
+  regiao_ocular_sobrancelhas: number;
+  nariz_boca_mandibula: number;
+  marcas_tatuagens_pele: number;
+}
+
+export type VereditoTecnicoFacial =
+  | 'COMPATIVEL_FORTE'
+  | 'COMPATIVEL_PARCIAL'
+  | 'INCONCLUSIVO'
+  | 'DIVERGENTE';
 
 export interface CandidatoSimilaridadeFacial {
   infrator_id: string;
@@ -215,6 +259,9 @@ export interface CandidatoSimilaridadeFacial {
   vulgo: string;
   score_similaridade_facial: number;
   nivel_confianca: 'ALTA' | 'MEDIA' | 'BAIXA';
+  veredito_tecnico?: VereditoTecnicoFacial;
+  subscores_biometricos?: SubscoresBiometricos;
+  foto_referencia_comparada?: string;
   pontos_convergentes_faciais: string[];
   pontos_divergentes_faciais: string[];
   justificativa_pericial: string;
@@ -226,6 +273,9 @@ export interface ResultadoReconhecimentoFacial {
   analise_biometrica_imagem: AnaliseBiometricaImagem;
   candidatos_compativeis: CandidatoSimilaridadeFacial[];
   resumo_parecer_forense: string;
+  total_fotos_comparadas?: number;
+  modo_pericia?: string;
+  motor_utilizado?: 'IA_VISAO_COMPARATIVA_MULTIMODAL' | 'VERIFICACAO_DETERMINISTICA_LOCAL';
 }
 
 export interface GangAreaZone {
@@ -247,6 +297,94 @@ export interface GangAreaZone {
   notes?: string;
   areaKm2?: number;
 }
+
+export type CategoriaDestaque =
+  | 'HOMICIDIO'
+  | 'ROUBO'
+  | 'FURTO'
+  | 'TRAFICO'
+  | 'PORTE_ARMA'
+  | 'RECEPTACAO'
+  | 'VEICULO_LOCALIZADO'
+  | 'VEICULO_ADULTERADO'
+  | 'OPERACAO'
+  | 'OUTROS';
+
+export interface RegistroPolicialDestaque {
+  id: string;
+  numero_bo: string;
+  data_fato: string;
+  hora_fato?: string;
+  categoria: CategoriaDestaque;
+  natureza_original: string;
+  natureza_consumado?: string;
+  natureza_secundaria?: string;
+  bairro: string;
+  logradouro: string;
+  municipio: string;
+  regiao_cia?: string;
+  envolvidos_nomes: string[];
+  envolvidos_raw: string;
+  vitimas?: string;
+  armas_apreendidas?: string;
+  drogas_apreendidas?: string;
+  veiculos?: string;
+  modus_operandi?: string;
+  resumo_fato: string;
+  status_prisao?: string;
+  equipe_responsavel?: string;
+  relator_nome?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  fonte_planilha_id?: string;
+  fonte_planilha_nome?: string;
+  fonte_aba?: string;
+  sincronizado_em: string;
+  alimentado_no_app?: boolean;
+  ocorrencia_app_id?: string;
+  infratores_vinculados_ids?: string[];
+}
+
+export interface SheetColumnMapping {
+  numero_bo: string;
+  data_fato: string;
+  hora_fato: string;
+  natureza_original: string;
+  natureza_consumado: string;
+  natureza_secundaria: string;
+  bairro: string;
+  logradouro: string;
+  numero_endereco: string;
+  municipio: string;
+  regiao_cia: string;
+  envolvidos_raw: string;
+  vitimas: string;
+  armas_apreendidas: string;
+  drogas_apreendidas: string;
+  veiculos: string;
+  modus_operandi: string;
+  resumo_fato: string;
+  status_prisao: string;
+  equipe_responsavel: string;
+  relator_nome: string;
+  latitude: string;
+  longitude: string;
+}
+
+export interface GoogleSheetsSyncConfig {
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  spreadsheetTitle?: string;
+  selectedTabs: string[];
+  syncAllTabs?: boolean;
+  autoSyncEnabled?: boolean;
+  autoSyncIntervalMinutes?: number;
+  lastSyncAt?: string;
+  lastSyncCount?: number;
+  tabSyncStats?: Record<string, number>;
+  columnMapping?: Partial<SheetColumnMapping>;
+}
+
 
 
 

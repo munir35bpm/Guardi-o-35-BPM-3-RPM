@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 import { db } from './src/backend/db.js';
 import { analyzeCrimeIntelligenceLocally } from './src/utils/intelligenceEngine.js';
 import { analyzeFacialRecognitionLocally } from './src/utils/facialForensicsEngine.js';
@@ -9,6 +9,10 @@ import {
   ensureServerDataLoaded,
   saveDatabaseToDiskCache,
   syncServerWithFirestore,
+  loadRegistrosDestaqueFromDisk,
+  saveRegistrosDestaqueToDisk,
+  loadSheetsConfigFromDisk,
+  saveSheetsConfigToDisk,
 } from './src/backend/serverPersistence.js';
 import {
   saveInfrator,
@@ -60,12 +64,13 @@ function safeJsonParse(raw: string | undefined): any {
 
 // Lazy-initialization utility for Gemini API client to prevent crashing on boot when key is missing
 let aiClient: GoogleGenAI | null = null;
+let aiClientKey: string | null = null;
 function getGeminiClient(): GoogleGenAI {
-  if (!aiClient) {
-    const key = process.env.GEMINI_API_KEY;
-    if (!key) {
-      throw new Error('GEMINI_API_KEY environment variable is required. Please set it in your environment/Secrets.');
-    }
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) {
+    throw new Error('GEMINI_API_KEY environment variable is required. Please set it in your environment/Secrets.');
+  }
+  if (!aiClient || aiClientKey !== key) {
     aiClient = new GoogleGenAI({
       apiKey: key,
       httpOptions: {
@@ -74,6 +79,7 @@ function getGeminiClient(): GoogleGenAI {
         }
       }
     });
+    aiClientKey = key;
   }
   return aiClient;
 }
@@ -841,6 +847,19 @@ app.post('/api/links', (req, res) => {
   }
 });
 
+// Helper: extract valid base64 inlineData part from a data URL (never sends raw base64 as text)
+function extractInlineImagePart(url?: string): { inlineData: { mimeType: string; data: string } } | null {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed.startsWith('data:image/')) return null;
+  const match = trimmed.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase();
+  const data = match[2].replace(/\s+/g, '');
+  if (!data || data.length < 100) return null;
+  return { inlineData: { mimeType, data } };
+}
+
 // ==========================================
 // MODULE A: AI POLICE REPORT PARSER
 // ==========================================
@@ -860,15 +879,20 @@ app.post('/api/ai/parse-report', async (req, res) => {
       return;
     }
 
-    const systemPrompt = `Você é um analista de inteligência criminal especializado no processamento e estruturação de ocorrências e relatórios policiais (Boletim de Ocorrência). 
+    const systemPrompt = `Você é um analista de inteligência criminal do 35º BPM (PMMG — Santa Luzia/MG) especializado no processamento e estruturação de Boletins de Ocorrência (REDS/B.O.).
 Sua tarefa é analisar a narrativa policial fornecida e extrair os dados em formato JSON estrito correspondente ao esquema de resposta.
 
-Tente geolocalizar o endereço aproximado mencionado na narrativa com coordenadas de São Paulo:
-- Heliópolis está tipicamente em torno de lat: -23.615, lng: -46.590
-- Paraisópolis está em torno de lat: -23.612, lng: -46.725
-- Brás está em torno de lat: -23.538, lng: -46.620
-- Pinheiros está em torno de lat: -23.562, lng: -46.702
-- Se nenhum local conhecido for listado, estime próximo ao centro de São Paulo (lat: -23.5505, lng: -46.6333) ou use pistas da narrativa.`;
+Geolocalize o endereço aproximado na circunscrição de Santa Luzia - MG (35º BPM) quando não houver outro município explícito:
+- Bom Destino: lat -19.7540, lng -43.8290
+- São Benedito / Av. Brasília / Av. Senhor do Bonfim / Rua Cassimiro de Abreu: lat -19.7760, lng -43.9130
+- Palmital / Conjunto Palmital: lat -19.7860, lng -43.9040
+- Baronesa: lat -19.7800, lng -43.9220
+- Cristina: lat -19.7890, lng -43.9180
+- Duquesa: lat -19.7750, lng -43.8960
+- Asteca: lat -19.7920, lng -43.9250
+- Frimisa / Carreira Comprida: lat -19.7650, lng -43.8610
+- Centro / Ponte Grande / Adeodato: lat -19.7694, lng -43.8515
+- Se nenhum bairro conhecido for citado, use o centro de Santa Luzia (lat: -19.7694, lng: -43.8564).`;
 
     const userPrompt = `Analise a seguinte narrativa de Boletim de Ocorrência policial e preencha as informações extraídas:
 Narrativa: "${narrative}"`;
@@ -876,9 +900,10 @@ Narrativa: "${narrative}"`;
     let parsedData = null;
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-hydrogen',
         contents: userPrompt,
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
           systemInstruction: systemPrompt,
           responseMimeType: 'application/json',
           responseSchema: {
@@ -892,7 +917,7 @@ Narrativa: "${narrative}"`;
               vulgos: {
                 type: Type.ARRAY,
                 items: { type: Type.STRING },
-                description: "Apelidos, alcunhas ou vulgos dos infratores citados (ex: 'Careca', 'Neguinho')."
+                description: "Apelidos, alcunhas ou vulgos dos infratores citados."
               },
               modus_operandi: {
                 type: Type.STRING,
@@ -900,27 +925,27 @@ Narrativa: "${narrative}"`;
               },
               veiculos: {
                 type: Type.STRING,
-                description: "Veículos utilizados na ação (ex: 'Moto Titan preta', 'Sprinter branca'). Caso contrário, 'Nenhum'."
+                description: "Veículos utilizados na ação (modelo, cor, placa se houver). Caso contrário, 'Nenhum'."
               },
               armas: {
                 type: Type.STRING,
-                description: "Armas empregadas (ex: 'Pistola semi-automática 9mm', 'Faca'). Caso contrário, 'Nenhuma'."
+                description: "Armas empregadas (tipo, calibre se houver). Caso contrário, 'Nenhuma'."
               },
               endereco: {
                 type: Type.STRING,
-                description: "Logradouro ou ponto de referência estimado onde ocorreu o crime."
+                description: "Logradouro, bairro e município onde ocorreu o crime."
               },
               lat: {
                 type: Type.NUMBER,
-                description: "Latitude geográfica estimada em São Paulo."
+                description: "Latitude geográfica estimada (Santa Luzia - MG por padrão)."
               },
               lng: {
                 type: Type.NUMBER,
-                description: "Longitude geográfica estimada em São Paulo."
+                description: "Longitude geográfica estimada (Santa Luzia - MG por padrão)."
               },
               tipificacao: {
                 type: Type.STRING,
-                description: "Tipificação penal sugerida (ex: 'Roubo de Carga', 'Roubo a Transeunte', 'Tráfico de Entorpecentes', 'Roubo de Veículo')."
+                description: "Tipificação penal sugerida."
               }
             },
             required: ["nome_envolvidos", "vulgos", "modus_operandi", "veiculos", "armas", "endereco", "lat", "lng", "tipificacao"]
@@ -955,92 +980,142 @@ Narrativa: "${narrative}"`;
 });
 
 // ==========================================
-// MODULE A2: ADVANCED CRIMINAL INTELLIGENCE ANALYSIS & TRIAGE (STRICT USER SCHEMA)
+// MODULE A2: ADVANCED CRIMINAL INTELLIGENCE ANALYSIS & TRIAGE (MULTIMODAL + HIGH PRECISION)
 // ==========================================
 app.post('/api/ai/intelligence-analysis', async (req, res) => {
   try {
-    const { narrative, lat, lng, radius_km, filters } = req.body;
-    if ((!narrative || narrative.trim() === '') && (!filters || Object.values(filters).every(v => !v))) {
-      res.status(400).json({ error: 'Insira a narrativa do fato ou pelo menos um filtro de características físicas/veículo.' });
+    await ensureServerDataLoaded();
+
+    const { narrative, lat, lng, radius_km, filters, evidence_image } = req.body || {};
+    const hasNarrative = Boolean(narrative && typeof narrative === 'string' && narrative.trim() !== '');
+    const hasFilters = Boolean(filters && Object.values(filters).some((v: any) => Boolean(v && String(v).trim())));
+    const evidenceImagePart = extractInlineImagePart(evidence_image);
+
+    if (!hasNarrative && !hasFilters && !evidenceImagePart) {
+      res.status(400).json({
+        error: 'Insira a narrativa do fato, selecione filtros de características físicas/veículo ou anexe uma evidência visual.'
+      });
       return;
     }
 
-    const narrativeText = narrative || 'Triagem criminal orientada por filtros de características físicas, tatuagens, cicatrizes e veículos informados.';
+    const narrativeText = hasNarrative
+      ? narrative.trim()
+      : 'Triagem criminal orientada por filtros de características físicas, tatuagens, cicatrizes, veículos e/ou evidência visual anexada.';
 
-    // 1. Gather all candidates in the system (or filtered by proximity if coordinates provided)
-    let candidates = db.infratores.map(i => db.getInfratorFull(i.id)).filter(Boolean);
+    // 1. Gather all candidates in the system (prioritized by proximity if coordinates provided)
+    let candidates = db.infratores.map((i) => db.getInfratorFull(i.id)).filter(Boolean);
     if (lat !== undefined && lng !== undefined) {
       const radius = Number(radius_km) || 10.0;
       const inRadius = db.matchSuspectsInRadius(Number(lat), Number(lng), radius);
       if (inRadius && inRadius.length > 0) {
-        const inRadiusIds = new Set(inRadius.map(c => c.id));
+        const inRadiusIds = new Set(inRadius.map((c: any) => c.id));
         candidates = [
           ...inRadius,
-          ...candidates.filter(c => !inRadiusIds.has(c.id))
+          ...candidates.filter((c: any) => !inRadiusIds.has(c.id))
         ];
       }
     }
 
-    let parsedResult: any = null;
+    // Load synced Google Sheets highlight records for cross-referencing
+    const registrosDestaque = loadRegistrosDestaqueFromDisk();
 
-    // Try executing with Gemini AI if client key is configured
+    // Compute deterministic baseline (used for highlight correlation + resilient fallback)
+    const localBaseline = analyzeCrimeIntelligenceLocally(
+      narrativeText,
+      candidates,
+      lat !== undefined && lng !== undefined ? { lat: Number(lat), lng: Number(lng) } : undefined,
+      filters,
+      registrosDestaque
+    );
+
+    let parsedResult: any = null;
+    let usedAi = false;
+
     try {
       const ai = getGeminiClient();
 
-      const formattedCandidates = candidates.map(c => ({
+      // Rich, compact, ZERO-base64 candidate dossier for Gemini
+      const formattedCandidates = candidates.map((c: any) => ({
         infrator_id: c.id,
         nome_completo: c.nome_completo,
         vulgo: c.vulgo,
+        data_nascimento: c.data_nascimento,
         gangue_faccao: c.gangue_faccao,
         periculosidade: c.periculosidade,
+        situacao_atual: c.situacao_atual || (c.status_mandado_prisao ? 'FORAGIDO' : 'EM_LIBERDADE'),
         mandado_ativo: c.status_mandado_prisao,
-        caracteristicas_fisicas: c.fisicas,
-        enderecos: c.enderecos.map((e: any) => `${e.tipo_endereco}: ${e.logradouro}, ${e.bairro} (${e.cidade})`),
-        historico_crimes: c.ocorrencias.map((o: any) => `[${o.numero_bo}] ${o.tipificacao_penal} (Papel: ${o.papel}) - MO: ${o.modus_operandi} - Armas: ${o.armas_utilizadas} - Veículo: ${o.veiculo_utilizado}`)
+        caracteristicas_fisicas: c.fisicas || null,
+        legendas_galeria_fotos: (c.galeria_fotos || [])
+          .filter((f: any) => f.tipo || f.descricao)
+          .map((f: any) => `[${f.tipo || 'FOTO'}] ${f.descricao || ''}`.trim()),
+        enderecos: (c.enderecos || []).map(
+          (e: any) => `${e.tipo_endereco}: ${e.logradouro || 'S/N'}, ${e.bairro} (${e.cidade})`
+        ),
+        comparsas_vinculados: (c.comparsas || [])
+          .filter((cp: any) => cp.comparsa)
+          .map((cp: any) => `${cp.comparsa.nome_completo} ("${cp.comparsa.vulgo}") - Grau: ${cp.grau}`),
+        historico_crimes: (c.ocorrencias || []).map(
+          (o: any) =>
+            `[${o.numero_bo}] ${o.tipificacao_penal} (${o.papel}) | MO: ${o.modus_operandi} | Armas: ${o.armas_utilizadas} | Veículo: ${o.veiculo_utilizado}`
+        ),
       }));
 
-      const systemPrompt = `Você é o Motor de Inteligência Policial da Seção de Inteligência do 35º BPM (PMMG - Guardião do Alto Rio das Velhas).
-Sua missão é atuar no estilo "Google de Inteligência Policial" para TRIAGEM & CRUZAMENTO DE FATOS NOVOS.
-Ao receber um fato novo (narrativa de roubo, furto, homicídio, tráfico ou relato detalhado de vítima/testemunha):
-1. Extração minuciosa de evidências estruturadas:
-   - Município, Bairro e Logradouro/Rua exata (ex: Rua Cassimiro de Abreu)
-   - Tipificação penal técnica
-   - Modus operandi resumido (ex: abordagem a mulher, alusão de arma, subtração rápida)
-   - Características declaradas:
-     * Pele / etnia (ex: Negra/Preta)
-     * Altura estimada (ex: ~1,75m)
-     * Compleição física (ex: magro, franzino, atlético)
-     * Vestimentas (ex: blusa de frio cinza, jaqueta, boné)
-     * Tatuagens e suas partes corporais anatômicas (ex: tatuagem no pescoço, face, braço, mão)
-     * Cicatrizes e sinais particulares
-     * Veículo / meio de transporte
-     * Rota de fuga (ex: evadiu sentido Av. Senhor do Bonfim)
-     * Comparsas, desafetos ou facções criminosas
-2. Varredura e Cruzamento de Inteligência com a base de infratores cadastrados:
-   - Avalie o score_compatibilidade (0 a 100%) baseado na convergência de características físicas, tatuagens (especialmente coincidência anatômica no pescoço/braço/mão), área de atuação na rua ou no corredor da rota de fuga, reincidência de crimes semelhantes (ex: roubos patrimoniais), vestimentas e desafetos/comparsas.
-   - Forneça justificativa analítica técnica e recomendação operacional clara.
-3. Avaliação do perímetro e alerta de reincidência operacional (ALTO, MEDIO ou BAIXO).`;
+      const relevantHighlights = (localBaseline.registros_destaque_correlatos || []).slice(0, 10);
 
-      const userPrompt = `NARRATIVA POLICIAL REGISTRADA:
+      const systemPrompt = `Você é o Motor Pericial de Inteligência Criminal da Seção de Inteligência do 35º BPM (PMMG — Santa Luzia/MG).
+Sua missão é atuar como "Google de Inteligência Policial" com MÁXIMA PRECISÃO FORENSE no reconhecimento de dados característicos, cruzando fatos novos contra o banco de investigados e os registros policiais de destaque.
+
+REGRAS CRÍTICAS DE PRECISÃO E CALIBRAÇÃO:
+1. EXTRAÇÃO COMPLETA: Extraia com fidelidade município, bairro, logradouro, tipificação penal, modus operandi, cor de pele, estatura (em metros ou faixa), compleição física, vestimentas, tatuagens (DESENHO + ZONA ANATÔMICA + LADO se houver), cicatrizes (TIPO + LOCAL), sinais particulares (dente, calvície, cabelo/barba, claudicação, piercing), armas, veículos/placas, rota de fuga e facções/comparsas.
+2. EVIDÊNCIA VISUAL (SE ANEXADA): Se uma imagem de evidência for enviada junto ao relato (tatuagem, cicatriz, suspeito, veículo ou câmera), descreva objetivamente os indícios visuais no campo "analise_evidencia_visual" e integre esses achados no cruzamento.
+3. CRUZAMENTO RIGOROSO POR 5 EIXOS (subscores 0 a 100 cada):
+   - fisico_biotipo: convergência real de pele, estatura (margem ±8cm = boa; >12cm = divergência!), compleição e faixa etária.
+   - tatuagens_cicatrizes: máxima pontuação quando coincidem DESENHO + ZONA ANATÔMICA (consulte caracteristicas_fisicas E legendas_galeria_fotos!).
+   - territorio_rota: bairro do fato, logradouro exato, corredor da rota de fuga e endereços cadastrados.
+   - modus_operandi_reincidencia: mesma tipificação penal, tática de abordagem, armas e veículos/placas.
+   - vinculos_faccao: facção/gangue, citação de vulgo (considere múltiplos apelidos separados por "/" ou ",") ou citação de comparsas vinculados.
+4. PENALIZAÇÃO OBRIGATÓRIA DE DIVERGÊNCIAS (ANTI-FALSO-POSITIVO):
+   - Nunca infle pontuação de um suspeito que CONTRADIZ características claras do fato (ex: relato diz "alto 1,85m branco com palhaço no braço" e o cadastro é "1,65m negro sem tatuagens").
+   - Registre explicitamente todas as divergências em "fatores_divergentes" e reduza o "score_compatibilidade".
+   - Retorne APENAS infratores que existam na lista fornecida (use exatamente o "infrator_id" da lista) e que tenham convergência real (>= 25%). Se ninguém convergir, retorne lista vazia ou apenas scores baixos honestos.
+   - Verifique "situacao_atual": se constar PRESO ou MORTO, alerte obrigatoriamente na justificativa e recomendação.
+5. Defina "nivel_compatibilidade": ALTA (>= 72), MEDIA (45-71), BAIXA (< 45).`;
+
+      const userPromptText = `NARRATIVA POLICIAL REGISTRADA:
 "${narrativeText}"
 
-FILTROS ESPECÍFICOS DE CARACTERÍSTICAS DECLARADAS (SE HOUVER):
+FILTROS ESTRUTURADOS DECLARADOS:
 ${JSON.stringify(filters || {}, null, 2)}
 
-BASE DE INFRATORES E SUSPEITOS CADASTRADOS NO SISTEMA:
+${relevantHighlights.length > 0 ? `OCORRÊNCIAS CORRELATAS NOS REGISTROS DE DESTAQUE (GOOGLE SHEETS 35º BPM):\n${JSON.stringify(relevantHighlights, null, 2)}\n` : ''}
+BASE DE INFRATORES CADASTRADOS NO 35º BPM (${formattedCandidates.length} fichas):
 ${JSON.stringify(formattedCandidates, null, 2)}
 
-Por favor, processe a ocorrência, execute o cruzamento minucioso de compatibilidade com os infratores cadastrados (valorizando correspondência de tatuagens, cicatrizes, sinais físicos, bairros e veículos) e gere o alerta de reincidência no perímetro.`;
+Processe o fato novo, realize o cruzamento calibrado pelos 5 eixos (penalizando divergências reais), cite eventuais ocorrências de destaque no alerta de perímetro e retorne estritamente no schema JSON.`;
+
+      const contentsParts: any[] = [];
+      if (evidenceImagePart) {
+        contentsParts.push({
+          text: 'EVIDÊNCIA VISUAL ANEXADA AO FATO NOVO (analise tatuagens, marcas, vestimentas, características faciais, armas ou veículo visíveis):'
+        });
+        contentsParts.push(evidenceImagePart);
+      }
+      contentsParts.push({ text: userPromptText });
 
       const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: userPrompt,
+        model: 'gemini-4-hydrogen',
+        contents: contentsParts,
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
           systemInstruction: systemPrompt,
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
+              analise_evidencia_visual: {
+                type: Type.STRING,
+                description: "Descrição pericial da imagem anexa (se houver); caso contrário, string vazia."
+              },
               ocorrencia_processada: {
                 type: Type.OBJECT,
                 properties: {
@@ -1077,6 +1152,24 @@ Por favor, processe a ocorrência, execute o cruzamento minucioso de compatibili
                     nome_completo: { type: Type.STRING },
                     vulgo: { type: Type.STRING },
                     score_compatibilidade: { type: Type.NUMBER },
+                    nivel_compatibilidade: { type: Type.STRING, enum: ["ALTA", "MEDIA", "BAIXA"] },
+                    subscores_caracteristicos: {
+                      type: Type.OBJECT,
+                      properties: {
+                        fisico_biotipo: { type: Type.NUMBER },
+                        tatuagens_cicatrizes: { type: Type.NUMBER },
+                        territorio_rota: { type: Type.NUMBER },
+                        modus_operandi_reincidencia: { type: Type.NUMBER },
+                        vinculos_faccao: { type: Type.NUMBER }
+                      },
+                      required: [
+                        "fisico_biotipo",
+                        "tatuagens_cicatrizes",
+                        "territorio_rota",
+                        "modus_operandi_reincidencia",
+                        "vinculos_faccao"
+                      ]
+                    },
                     fatores_convergentes: {
                       type: Type.ARRAY,
                       items: { type: Type.STRING }
@@ -1093,7 +1186,10 @@ Por favor, processe a ocorrência, execute o cruzamento minucioso de compatibili
                     "nome_completo",
                     "vulgo",
                     "score_compatibilidade",
+                    "nivel_compatibilidade",
+                    "subscores_caracteristicos",
                     "fatores_convergentes",
+                    "fatores_divergentes",
                     "justificativa_analitica",
                     "recomendacao_operacional"
                   ]
@@ -1114,53 +1210,61 @@ Por favor, processe a ocorrência, execute o cruzamento minucioso de compatibili
       });
 
       parsedResult = safeJsonParse(response.text);
+      if (parsedResult && parsedResult.ocorrencia_processada) {
+        usedAi = true;
+      }
     } catch (aiError: any) {
-      console.warn('Gemini Intelligence Analysis call failed, falling back to built-in Intelligence Engine:', aiError?.message || aiError);
+      console.warn('Gemini Intelligence Analysis call failed, falling back to deterministic Intelligence Engine:', aiError?.message || aiError);
     }
 
-    // Fallback: If AI is unavailable or output couldn't be parsed, run deterministic intelligence engine
     if (!parsedResult || !parsedResult.ocorrencia_processada) {
-      parsedResult = analyzeCrimeIntelligenceLocally(
-        narrativeText,
-        candidates,
-        lat !== undefined && lng !== undefined ? { lat: Number(lat), lng: Number(lng) } : undefined,
-        filters
-      );
+      parsedResult = localBaseline;
+    } else {
+      parsedResult.motor_utilizado = 'IA_MULTIMODAL_FORENSE';
+      if (localBaseline.registros_destaque_correlatos && localBaseline.registros_destaque_correlatos.length > 0) {
+        parsedResult.registros_destaque_correlatos = localBaseline.registros_destaque_correlatos;
+      }
     }
 
-    // Enrich cruzamento_suspeitos with full suspect profiles for frontend rendering
+    // Validate IDs against real database, enrich full suspect details, and deduplicate
     if (Array.isArray(parsedResult.cruzamento_suspeitos)) {
-      parsedResult.cruzamento_suspeitos = parsedResult.cruzamento_suspeitos.map((item: any) => {
-        const fullProfile = db.getInfratorFull(item.infrator_id);
-        return {
-          ...item,
-          suspect_details: fullProfile
-        };
-      }).sort((a: any, b: any) => (b.score_compatibilidade || 0) - (a.score_compatibilidade || 0));
+      const seenIds = new Set<string>();
+      parsedResult.cruzamento_suspeitos = parsedResult.cruzamento_suspeitos
+        .map((item: any) => {
+          const fullProfile = db.getInfratorFull(item.infrator_id);
+          if (!fullProfile || seenIds.has(fullProfile.id)) return null;
+          seenIds.add(fullProfile.id);
+          const score = Math.max(0, Math.min(100, Math.round(Number(item.score_compatibilidade) || 0)));
+          return {
+            ...item,
+            infrator_id: fullProfile.id,
+            nome_completo: fullProfile.nome_completo,
+            vulgo: fullProfile.vulgo,
+            score_compatibilidade: score,
+            nivel_compatibilidade:
+              item.nivel_compatibilidade || (score >= 72 ? 'ALTA' : score >= 45 ? 'MEDIA' : 'BAIXA'),
+            suspect_details: fullProfile,
+          };
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) => (b.score_compatibilidade || 0) - (a.score_compatibilidade || 0));
     }
 
-    res.json(parsedResult);
+    res.json({
+      ...parsedResult,
+      motor_utilizado: usedAi ? 'IA_MULTIMODAL_FORENSE' : 'MOTOR_HEURISTICO_LOCAL',
+    });
   } catch (error: any) {
     console.error('Error in intelligence-analysis:', error);
-    try {
-      const fallback = analyzeCrimeIntelligenceLocally(
-        req.body?.narrative || '',
-        undefined,
-        req.body?.lat !== undefined && req.body?.lng !== undefined ? { lat: Number(req.body.lat), lng: Number(req.body.lng) } : undefined,
-        req.body?.filters
-      );
-      res.json(fallback);
-    } catch (fbErr) {
-      res.status(500).json({ error: error.message });
-    }
+    res.status(500).json({ error: error.message || 'Falha ao executar cruzamento de inteligência.' });
   }
 });
 
 // ==========================================
-// MODULE A3: AI FACIAL RECOGNITION & BIOMETRIC MATCHING
+// MODULE A3: TRUE MULTIMODAL AI FACIAL RECOGNITION & BIOMETRIC COMPARISON
 // ==========================================
 app.post(['/api/ai/facial-recognition-match', '/api/ai/facial-recognition-match/'], async (req, res) => {
-  const { image, additional_context } = req.body || {};
+  const { image, additional_context, focus_mode, filters } = req.body || {};
 
   if (!image) {
     res.status(400).json({ error: 'A imagem para reconhecimento facial é obrigatória.' });
@@ -1168,91 +1272,196 @@ app.post(['/api/ai/facial-recognition-match', '/api/ai/facial-recognition-match/
   }
 
   try {
+    await ensureServerDataLoaded();
+
+    const probeImagePart = extractInlineImagePart(image);
+    if (!probeImagePart) {
+      res.status(400).json({
+        error: 'Formato de imagem inválido. Envie uma imagem JPEG, PNG ou WEBP válida.'
+      });
+      return;
+    }
+
     let ai;
     try {
       ai = getGeminiClient();
     } catch (e: any) {
-      console.warn('Gemini client not initialized, using local forensic facial engine:', e.message);
-      const fallbackResult = analyzeFacialRecognitionLocally(image, additional_context || '');
-      res.json(fallbackResult);
+      // Only return local deterministic result if there is an exact file match; otherwise report clearly
+      const exactCheck = analyzeFacialRecognitionLocally(image, additional_context || '');
+      if (exactCheck.candidatos_compativeis.some((c) => c.score_similaridade_facial >= 95)) {
+        res.json(exactCheck);
+        return;
+      }
+      res.status(503).json({
+        error: 'Motor visual multimodal (Gemini API) não está configurado no servidor. Não é possível realizar comparação biométrica facial sem o motor de visão IA.'
+      });
       return;
     }
 
-    // Extract mime type and clean base64 data
-    let mimeType = 'image/jpeg';
-    let base64Data = image;
+    const mode: string =
+      focus_mode === 'marcas_tatuagens' || focus_mode === 'baixa_qualidade'
+        ? focus_mode
+        : 'completo';
 
-    if (image.startsWith('data:')) {
-      const match = image.match(/^data:([^;]+);base64,(.+)$/);
-      if (match) {
-        mimeType = match[1];
-        base64Data = match[2];
+    // Gather all suspects and prioritize by optional context filters if provided
+    let allSuspects = db.infratores
+      .map((i) => db.getInfratorFull(i.id))
+      .filter(Boolean);
+
+    const normFilter = (v?: string) =>
+      (v || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .trim();
+
+    if (filters && (filters.cor_pele || filters.bairro || filters.faccao)) {
+      const fPele = normFilter(filters.cor_pele);
+      const fBairro = normFilter(filters.bairro);
+      const fFaccao = normFilter(filters.faccao);
+
+      allSuspects = [...allSuspects].sort((a: any, b: any) => {
+        const scorePref = (s: any) => {
+          let p = 0;
+          if (fPele && normFilter(s.fisicas?.cor_pele).includes(fPele)) p += 3;
+          if (fFaccao && normFilter(s.gangue_faccao).includes(fFaccao)) p += 3;
+          if (fBairro && (s.enderecos || []).some((e: any) => normFilter(e.bairro).includes(fBairro))) p += 3;
+          return p;
+        };
+        return scorePref(b) - scorePref(a);
+      });
+    }
+
+    // Build TRUE MULTIMODAL interleaved content parts:
+    // Probe Image + EVERY candidate's real reference photo(s) as inlineData (ZERO base64 text in prompt!)
+    const contentsParts: any[] = [];
+
+    const modeInstructions: Record<string, string> = {
+      completo: 'MODO PERÍCIA FACIAL COMPLETA: Compare rigorosamente toda a geometria craniofacial, região ocular/sobrancelhas, nariz, lábios, queixo/mandíbula, orelhas e sinais visíveis.',
+      marcas_tatuagens: 'MODO ROSTO + TATUAGENS/CICATRIZES: Além dos marcos faciais, dê peso máximo a tatuagens visíveis (pescoço, face, braços, mãos), cicatrizes, sinais particulares e fotos da galeria de tatuagens dos cadastrados.',
+      baixa_qualidade: 'MODO CÂMERA CCTV / PARCIAL / BAIXA RESOLUÇÃO: A imagem consulta pode apresentar baixa nitidez, ângulo oblíquo, iluminação ruim, boné/óculos/máscara ou oclusão parcial. Priorize marcos invariantes (contorno facial/mandíbula, proporção testa-olhos-nariz, orelhas, implantação capilar, tatuagens visíveis) e calibre a confiança proporcionalmente à nitidez disponível.',
+    };
+
+    contentsParts.push({
+      text: `=== IMAGEM DE CONSULTA (ALVO DESCONHECIDO / PROBE) ===
+${modeInstructions[mode]}
+${additional_context ? `PISTAS OPERACIONAIS INFORMADAS PELA EQUIPE: "${additional_context}"` : ''}
+${filters && (filters.cor_pele || filters.bairro || filters.faccao) ? `FILTROS DE CONTEXTO INFORMADOS: ${JSON.stringify(filters)}` : ''}
+Analise primeiro a imagem abaixo (IMAGEM DE CONSULTA) e extraia todos os marcos biométricos e a qualidade da foto:`
+    });
+    contentsParts.push(probeImagePart);
+
+    contentsParts.push({
+      text: `=== ACERVO FOTOGRÁFICO OFICIAL DO 35º BPM (${allSuspects.length} FICHAS CADASTRADAS) ===
+Abaixo seguem as fichas e as FOTOS REAIS de referência de cada infrator cadastrado. Confronte VISUALMENTE a IMAGEM DE CONSULTA acima contra CADA foto oficial abaixo:`
+    });
+
+    const MAX_TOTAL_REF_IMAGES = 28;
+    let attachedRefPhotos = 0;
+
+    for (let idx = 0; idx < allSuspects.length; idx++) {
+      const s: any = allSuspects[idx];
+      const fis = s.fisicas;
+      const bairros = (s.enderecos || []).map((e: any) => e.bairro).filter(Boolean).join(', ');
+      const gallery = Array.isArray(s.galeria_fotos) ? s.galeria_fotos : [];
+
+      const candidateImages: Array<{ label: string; part: { inlineData: { mimeType: string; data: string } } }> = [];
+      const seenDataPrefixes = new Set<string>();
+
+      const primaryPart = extractInlineImagePart(s.foto_url);
+      if (primaryPart && attachedRefPhotos < MAX_TOTAL_REF_IMAGES) {
+        const key = primaryPart.inlineData.data.slice(0, 120);
+        seenDataPrefixes.add(key);
+        candidateImages.push({ label: 'FOTO PRINCIPAL (ROSTO)', part: primaryPart });
+        attachedRefPhotos++;
+      }
+
+      // Prioritize gallery photos according to focus_mode
+      const sortedGallery = [...gallery].sort((a: any, b: any) => {
+        const rank = (g: any) => {
+          const t = (g.tipo || '').toUpperCase();
+          if (mode === 'marcas_tatuagens') {
+            if (t === 'TATUAGEM' || t === 'CICATRIZ' || t === 'SINAL') return 0;
+            if (t === 'ROSTO' || t === 'PERFIL') return 1;
+            return 2;
+          }
+          if (t === 'ROSTO' || t === 'PERFIL') return 0;
+          if (t === 'TATUAGEM' || t === 'CICATRIZ') return 1;
+          return 2;
+        };
+        return rank(a) - rank(b);
+      });
+
+      let extraForSuspect = 0;
+      const maxExtraPerSuspect = mode === 'marcas_tatuagens' ? 2 : 1;
+      for (const g of sortedGallery) {
+        if (extraForSuspect >= maxExtraPerSuspect || attachedRefPhotos >= MAX_TOTAL_REF_IMAGES) break;
+        const gPart = extractInlineImagePart(g.url);
+        if (!gPart) continue;
+        const key = gPart.inlineData.data.slice(0, 120);
+        if (seenDataPrefixes.has(key)) continue;
+        seenDataPrefixes.add(key);
+        candidateImages.push({
+          label: `GALERIA [${g.tipo || 'FOTO'}]${g.descricao ? ` - ${g.descricao}` : ''}`,
+          part: gPart,
+        });
+        attachedRefPhotos++;
+        extraForSuspect++;
+      }
+
+      const candidateHeader = [
+        `--- REFERÊNCIA #${idx + 1} ---`,
+        `ID: ${s.id}`,
+        `NOME: ${s.nome_completo}`,
+        `VULGO: ${s.vulgo}`,
+        `FACÇÃO: ${s.gangue_faccao || 'Não informada'} | SITUAÇÃO: ${s.situacao_atual || (s.status_mandado_prisao ? 'FORAGIDO' : 'EM_LIBERDADE')} | MANDADO ATIVO: ${s.status_mandado_prisao ? 'SIM' : 'NÃO'}`,
+        `FÍSICAS: Pele=${fis?.cor_pele || 'N/I'}, Altura=${fis?.altura_estimada ? `${fis.altura_estimada}m` : 'N/I'}, Compleição=${fis?.compleicao || 'N/I'}`,
+        `TATUAGENS: ${fis?.tatuagens_detalhes || 'Não informadas'}`,
+        `CICATRIZES: ${fis?.cicatrizes || 'Não informadas'} | SINAIS: ${fis?.sinais_particulares || 'Nenhum'}`,
+        bairros ? `BAIRROS: ${bairros}` : '',
+        candidateImages.length === 0 ? '(Sem foto base64 disponível para comparação visual direta — comparar apenas por descritores se aplicável)' : `FOTOS ANEXADAS DESTE ALVO: ${candidateImages.map((ci) => ci.label).join(' | ')}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      contentsParts.push({ text: candidateHeader });
+      for (const ci of candidateImages) {
+        contentsParts.push({ text: `[${ci.label} de ${s.nome_completo} (${s.id})]:` });
+        contentsParts.push(ci.part);
       }
     }
 
-    // Gather all registered suspects with their physical characteristics and full photo gallery
-    const candidates = db.infratores.map(i => {
-      const full = db.getInfratorFull(i.id);
-      return {
-        infrator_id: i.id,
-        nome_completo: i.nome_completo,
-        vulgo: i.vulgo,
-        gangue_faccao: i.gangue_faccao,
-        periculosidade: i.periculosidade,
-        mandado_ativo: i.status_mandado_prisao,
-        foto_url: i.foto_url,
-        galeria_fotos: (i.galeria_fotos || []).map(f => ({
-          tipo: f.tipo,
-          descricao: f.descricao,
-          principal: f.principal
-        })),
-        caracteristicas_fisicas: full?.fisicas || {
-          pele: 'Parda',
-          altura_estimada: '1.75m',
-          compleicao: 'Média',
-          cabelo: 'Curto escuro',
-          olhos: 'Castanhos',
-          tatuagens: 'Não informadas',
-          cicatrizes: 'Não informadas',
-          outros_sinais: 'Nenhum'
-        }
-      };
+    contentsParts.push({
+      text: `=== INSTRUÇÃO FINAL DE PERÍCIA COMPARATIVA ===
+Confronte a IMAGEM DE CONSULTA (enviada no início) VISUALMENTE contra todas as fotos de referência acima.
+Preencha estritamente o JSON solicitado, listando os candidatos mais relevantes (até 5) ordenados por score_similaridade_facial decrescente.
+ATENÇÃO MÁXIMA: Se a pessoa na IMAGEM DE CONSULTA NÃO for nenhum dos indivíduos fotografados nas referências acima, NÃO force um falso positivo — atribua scores baixos (< 35%), veredito_tecnico "DIVERGENTE" e informe com transparência no resumo_parecer_forense que não houve identificação positiva no acervo atual.`
     });
 
-    const systemPrompt = `Você é um Perito Papiloscopista e Analista Forense Sênior de Reconhecimento Facial e Biometria Humana da Seção de Inteligência do 35º BPM (PMMG - Guardião do Alto Rio das Velhas).
-Sua missão é realizar uma perícia biométrica facial e morfológica comparativa entre a foto fornecida (vítima/câmera de monitoramento/abordagem policial) e o banco de dados oficial de alvos/infratores cadastrados.
+    const systemPrompt = `Você é um Perito Criminal e Especialista Forense em Reconhecimento Facial (Análise Morfológica Comparativa FISWG) da Seção de Inteligência do 35º BPM (PMMG — Santa Luzia/MG).
 
-Diretrizes da Análise Pericial:
-1. Extraia com precisão os marcos biométricos da imagem de entrada: formato do crânio/rosto (oval, quadrado, triangular), distância interpupilar estimada, linhas da mandíbula e queixo, padrão nasal (largura da base, dorso), formato dos lábios, orelhas, padrão capilar/calvície, tom de pele e quaisquer sinais distintivos particulares (cicatrizes, tatuagens faciais/pescoço, piercings, marcas de nascença, barba/bigode).
-2. Compare detalhadamente essa biometria com TODOS os perfis do banco de dados de infratores fornecido.
-3. Atribua um score de similaridade facial de 0 a 100% para cada suspeito compatível, discriminando com clareza os pontos convergentes da morfologia facial e os pontos divergentes.
-4. Defina o nível de confiança (ALTA para scores >= 75%, MEDIA para 45-74%, BAIXA para < 45%).
-5. Formule uma justificativa pericial formal com terminologia técnica policial/forense e recomendações operacionais para os policiais em campo (ex: confirmação via identificação papiloscópica, abordagem preventiva com cautela).
-
-Responda estritamente no formato do esquema JSON solicitado.`;
-
-    const userPrompt = `FOTO DE ENTRADA / PESSOA DE INTERESSE ENVIADA PARA RECONHECIMENTO FACIAL.
-${additional_context ? `CONTEXTO OPERACIONAL ADICIONAL: "${additional_context}"` : ''}
-
-BANCO DE DADOS DE FICHAS CADASTRAIS DOS INFRATORES DO 35º BPM:
-${JSON.stringify(candidates, null, 2)}
-
-Execute a análise biométrica da foto e confronte os padrões faciais contra cada alvo do banco de dados, listando os mais compatíveis por ordem decrescente de similaridade.`;
+PROTOCOLO PERICIAL OBRIGATÓRIO:
+1. INSPEÇÃO BIOMÉTRICA DA IMAGEM DE CONSULTA:
+   - Avalie a qualidade da imagem (ALTA, MEDIA ou BAIXA) considerando foco, resolução, iluminação, ângulo (frontal, 3/4, perfil) e oclusões (boné, óculos, máscara, sombra).
+   - Descreva objetivamente: formato do rosto, estrutura óssea/mandíbula/queixo, região ocular/sobrancelhas/distância interpupilar, padrão nasal e labial (ponte, ponta, narinas, filtro labial), orelhas/contorno, cabelo/barba, tom de pele e quaisquer tatuagens/cicatrizes/marcas visíveis.
+2. CONFRONTO VISUAL DIRETO (PROBE vs. FOTOS OFICIAIS):
+   - Compare os marcos estruturais INVARIANTES (que não mudam facilmente com corte de cabelo ou barba): formato do crânio, proporção dos terços faciais, arco das sobrancelhas, formato dos olhos, largura/perfil do nariz, contorno dos lábios, formato do queixo/mandíbula, orelhas e tatuagens/cicatrizes permanentes.
+   - Se a foto consulta for a MESMA PESSOA de uma referência (mesmo com iluminação, idade, ângulo, corte de cabelo ou barba diferentes), pontue entre 80% e 99% (veredito_tecnico: "COMPATIVEL_FORTE", nivel_confianca: "ALTA") e cite os marcos exatos que confirmam a identidade.
+   - Se houver forte semelhança mas com baixa nitidez/oclusão/ângulo que impeça certeza, pontue entre 55% e 79% (veredito_tecnico: "COMPATIVEL_PARCIAL", nivel_confianca: "MEDIA").
+   - Se houver apenas semelhança genérica (ex: mesma etnia ou cabelo), pontue entre 30% e 54% (veredito_tecnico: "INCONCLUSIVO", nivel_confianca: "BAIXA").
+   - Se os marcos estruturais forem claramente de PESSOAS DIFERENTES, pontue ABAIXO DE 35% (veredito_tecnico: "DIVERGENTE", nivel_confianca: "BAIXA"). JAMAIS produza falsos positivos!
+3. SUB-SCORES BIOMÉTRICOS (0 a 100 cada):
+   - estrutura_craniofacial (formato rosto, testa, maçãs, mandíbula/queixo)
+   - regiao_ocular_sobrancelhas (olhos, pálpebras, sobrancelhas, distância interpupilar)
+   - nariz_boca_mandibula (dorso/asas do nariz, lábios, filtro labial, mento)
+   - marcas_tatuagens_pele (tom de pele, tatuagens, cicatrizes, sinais distintivos)
+4. Use EXATAMENTE o "infrator_id" fornecido nas referências acima. Nunca invente IDs.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.7-flash',
-      contents: [
-        {
-          inlineData: {
-            mimeType: mimeType,
-            data: base64Data
-          }
-        },
-        {
-          text: userPrompt
-        }
-      ],
+      model: 'gemini-4-hydrogen',
+      contents: contentsParts,
       config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
         systemInstruction: systemPrompt,
         responseMimeType: 'application/json',
         responseSchema: {
@@ -1261,20 +1470,31 @@ Execute a análise biométrica da foto e confronte os padrões faciais contra ca
             analise_biometrica_imagem: {
               type: Type.OBJECT,
               properties: {
-                descricao_geral: { type: Type.STRING, description: "Descrição morfológica e estrutural geral da face identificada" },
-                faixa_etaria_estimada: { type: Type.STRING, description: "Faixa etária aparente (ex: 22 a 28 anos)" },
-                formato_rosto: { type: Type.STRING, description: "Formato geométrico facial (ex: Oval, Quadrado, Triangular, Diamante)" },
-                cor_pele_estimada: { type: Type.STRING, description: "Tom de pele aparente (ex: Parda, Branca, Negra, Clara)" },
-                cabelo_e_barba: { type: Type.STRING, description: "Padrão capilar, corte, calvície e pelos faciais/barba" },
-                olhos_sobrancelhas: { type: Type.STRING, description: "Morfologia ocular, formato de sobrancelhas e distância relativa" },
-                marcas_distintivas_visiveis: { type: Type.STRING, description: "Tatuagens, cicatrizes, marcas, manchas ou particularidades" }
+                descricao_geral: { type: Type.STRING },
+                qualidade_imagem: { type: Type.STRING, enum: ["ALTA", "MEDIA", "BAIXA"] },
+                observacao_qualidade: { type: Type.STRING },
+                faixa_etaria_estimada: { type: Type.STRING },
+                formato_rosto: { type: Type.STRING },
+                cor_pele_estimada: { type: Type.STRING },
+                cabelo_e_barba: { type: Type.STRING },
+                olhos_sobrancelhas: { type: Type.STRING },
+                estrutura_ossea_mandibula: { type: Type.STRING },
+                padrao_nasal_labial: { type: Type.STRING },
+                orelhas_e_contorno: { type: Type.STRING },
+                acessorios_oclusao: { type: Type.STRING },
+                marcas_distintivas_visiveis: { type: Type.STRING }
               },
               required: [
                 "descricao_geral",
+                "qualidade_imagem",
+                "observacao_qualidade",
                 "faixa_etaria_estimada",
                 "formato_rosto",
                 "cor_pele_estimada",
                 "cabelo_e_barba",
+                "olhos_sobrancelhas",
+                "estrutura_ossea_mandibula",
+                "padrao_nasal_labial",
                 "marcas_distintivas_visiveis"
               ]
             },
@@ -1286,20 +1506,38 @@ Execute a análise biométrica da foto e confronte os padrões faciais contra ca
                   infrator_id: { type: Type.STRING },
                   nome_completo: { type: Type.STRING },
                   vulgo: { type: Type.STRING },
-                  score_similaridade_facial: { type: Type.NUMBER, description: "Pontuação percentual de compatibilidade facial de 0 a 100" },
+                  score_similaridade_facial: { type: Type.NUMBER },
                   nivel_confianca: { type: Type.STRING, enum: ["ALTA", "MEDIA", "BAIXA"] },
+                  veredito_tecnico: {
+                    type: Type.STRING,
+                    enum: ["COMPATIVEL_FORTE", "COMPATIVEL_PARCIAL", "INCONCLUSIVO", "DIVERGENTE"]
+                  },
+                  subscores_biometricos: {
+                    type: Type.OBJECT,
+                    properties: {
+                      estrutura_craniofacial: { type: Type.NUMBER },
+                      regiao_ocular_sobrancelhas: { type: Type.NUMBER },
+                      nariz_boca_mandibula: { type: Type.NUMBER },
+                      marcas_tatuagens_pele: { type: Type.NUMBER }
+                    },
+                    required: [
+                      "estrutura_craniofacial",
+                      "regiao_ocular_sobrancelhas",
+                      "nariz_boca_mandibula",
+                      "marcas_tatuagens_pele"
+                    ]
+                  },
+                  foto_referencia_comparada: { type: Type.STRING },
                   pontos_convergentes_faciais: {
                     type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: "Semelhanças anatômicas observadas (ex: linha da mandíbula, nariz largo, formato do queixo)"
+                    items: { type: Type.STRING }
                   },
                   pontos_divergentes_faciais: {
                     type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: "Diferenças observadas (ex: ausência de cavanhaque no registro, comprimento de cabelo)"
+                    items: { type: Type.STRING }
                   },
-                  justificativa_pericial: { type: Type.STRING, description: "Parecer técnico da comparação morfológica" },
-                  recomendacao_operacional: { type: Type.STRING, description: "Instrução tática para a guarnição em serviço" }
+                  justificativa_pericial: { type: Type.STRING },
+                  recomendacao_operacional: { type: Type.STRING }
                 },
                 required: [
                   "infrator_id",
@@ -1307,6 +1545,8 @@ Execute a análise biométrica da foto e confronte os padrões faciais contra ca
                   "vulgo",
                   "score_similaridade_facial",
                   "nivel_confianca",
+                  "veredito_tecnico",
+                  "subscores_biometricos",
                   "pontos_convergentes_faciais",
                   "pontos_divergentes_faciais",
                   "justificativa_pericial",
@@ -1314,38 +1554,79 @@ Execute a análise biométrica da foto e confronte os padrões faciais contra ca
                 ]
               }
             },
-            resumo_parecer_forense: {
-              type: Type.STRING,
-              description: "Resumo conclusivo da análise de reconhecimento facial e nível geral de assertividade"
-            }
+            resumo_parecer_forense: { type: Type.STRING }
           },
           required: ["analise_biometrica_imagem", "candidatos_compativeis", "resumo_parecer_forense"]
         }
       }
     });
 
-    const parsedResult = safeJsonParse(response.text) || JSON.parse(response.text || '{}');
+    const parsedResult = safeJsonParse(response.text);
+    if (!parsedResult || !parsedResult.analise_biometrica_imagem) {
+      throw new Error('O motor visual retornou uma resposta incompleta. Tente novamente com uma imagem mais nítida.');
+    }
 
-    // Enrich candidate results with full suspect details (addresses, occurrences, physical features, gang, etc.)
+    // Validate candidate IDs against DB and enrich full suspect profiles
     if (Array.isArray(parsedResult.candidatos_compativeis)) {
-      parsedResult.candidatos_compativeis = parsedResult.candidatos_compativeis.map((item: any) => {
-        const fullProfile = db.getInfratorFull(item.infrator_id);
-        return {
-          ...item,
-          suspect_details: fullProfile
-        };
-      }).sort((a: any, b: any) => (b.score_similaridade_facial || 0) - (a.score_similaridade_facial || 0));
+      const seenIds = new Set<string>();
+      parsedResult.candidatos_compativeis = parsedResult.candidatos_compativeis
+        .map((item: any) => {
+          const fullProfile = db.getInfratorFull(item.infrator_id);
+          if (!fullProfile || seenIds.has(fullProfile.id)) return null;
+          seenIds.add(fullProfile.id);
+          const score = Math.max(0, Math.min(100, Math.round(Number(item.score_similaridade_facial) || 0)));
+          return {
+            ...item,
+            infrator_id: fullProfile.id,
+            nome_completo: fullProfile.nome_completo,
+            vulgo: fullProfile.vulgo,
+            score_similaridade_facial: score,
+            nivel_confianca:
+              item.nivel_confianca || (score >= 78 ? 'ALTA' : score >= 50 ? 'MEDIA' : 'BAIXA'),
+            veredito_tecnico:
+              item.veredito_tecnico ||
+              (score >= 80
+                ? 'COMPATIVEL_FORTE'
+                : score >= 55
+                ? 'COMPATIVEL_PARCIAL'
+                : score >= 35
+                ? 'INCONCLUSIVO'
+                : 'DIVERGENTE'),
+            suspect_details: fullProfile,
+          };
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) => (b.score_similaridade_facial || 0) - (a.score_similaridade_facial || 0));
     }
 
-    res.json(parsedResult);
+    res.json({
+      ...parsedResult,
+      total_fotos_comparadas: attachedRefPhotos,
+      modo_pericia: mode,
+      motor_utilizado: 'IA_VISAO_COMPARATIVA_MULTIMODAL',
+    });
   } catch (error: any) {
-    console.error('Error in facial-recognition-match, switching to local forensic engine:', error);
+    console.error('Error in facial-recognition-match:', error);
+    // Check if the uploaded file is an exact binary match to a registered photo
     try {
-      const fallbackResult = analyzeFacialRecognitionLocally(image, additional_context || '');
-      res.json(fallbackResult);
-    } catch (fbErr: any) {
-      res.status(500).json({ error: error.message || 'Falha ao processar biometria facial.' });
+      const exactCheck = analyzeFacialRecognitionLocally(image, additional_context || '');
+      if (exactCheck.candidatos_compativeis.some((c) => c.score_similaridade_facial >= 95)) {
+        res.json(exactCheck);
+        return;
+      }
+    } catch {
+      // ignore
     }
+    const rawMsg = String(error?.message || '');
+    let friendlyError = 'Erro ao comunicar com o motor de visão IA. Tente novamente em instantes.';
+    if (rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('402') || rawMsg.includes('429')) {
+      friendlyError = 'Limite de cota/créditos da API Gemini atingido no momento. Verifique os créditos do projeto no AI Studio e tente novamente.';
+    } else if (rawMsg && !rawMsg.startsWith('{')) {
+      friendlyError = rawMsg;
+    }
+    res.status(502).json({
+      error: `Falha na análise biométrica visual: ${friendlyError}`
+    });
   }
 });
 
@@ -1417,7 +1698,7 @@ ${JSON.stringify(formattedCandidates, null, 2)}
 Por favor, faça a análise comparativa de inteligência para cada suspeito listado acima e retorne os scores e análises de compatibilidade estruturados.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.7-flash',
+      model: 'gemini-4-hydrogen',
       contents: userPrompt,
       config: {
         systemInstruction: systemPrompt,
@@ -1599,7 +1880,7 @@ ${JSON.stringify(registeredSuspects, null, 2)}
 Classifique e estruture o organograma completo com os infratores cadastrados e classificados nos 3 níveis piramidais.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.7-flash',
+      model: 'gemini-4-hydrogen',
       contents: userPrompt,
       config: {
         systemInstruction: systemPrompt,
@@ -2534,6 +2815,116 @@ app.get('/api/orcrim/:id/dossier', (req, res) => {
   }
 });
 
+
+// ==========================================
+// INFRATOR-OCORRÊNCIA LINKS & REGISTROS DE DESTAQUE API
+// ==========================================
+
+app.get('/api/infrator-ocorrencias', async (_req, res) => {
+  try {
+    await ensureServerDataLoaded();
+    res.json(db.infrator_ocorrencia || []);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/registros-destaque', (_req, res) => {
+  try {
+    const list = loadRegistrosDestaqueFromDisk();
+    res.json(list);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/registros-destaque', (req, res) => {
+  try {
+    const record = req.body;
+    if (!record || !record.id) {
+      res.status(400).json({ error: 'Registro inválido (id obrigatório).' });
+      return;
+    }
+    const existing = loadRegistrosDestaqueFromDisk();
+    const map = new Map<string, any>(existing.map((r: any) => [r.id, r]));
+    map.set(record.id, { ...(map.get(record.id) || {}), ...record });
+    const next = Array.from(map.values());
+    saveRegistrosDestaqueToDisk(next);
+    res.json({ success: true, count: next.length });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/registros-destaque/batch', (req, res) => {
+  try {
+    const { records, replaceSpreadsheetId, reconcileOptions } = req.body || {};
+    if (!Array.isArray(records)) {
+      res.status(400).json({ error: 'Campo records deve ser um array.' });
+      return;
+    }
+    let existing = loadRegistrosDestaqueFromDisk();
+
+    if (replaceSpreadsheetId) {
+      existing = existing.filter((r: any) => r.fonte_planilha_id !== replaceSpreadsheetId);
+    } else if (reconcileOptions && reconcileOptions.spreadsheetId) {
+      const tabSet = new Set<string>(Array.isArray(reconcileOptions.syncedTabs) ? reconcileOptions.syncedTabs : []);
+      const validSet = new Set<string>(Array.isArray(reconcileOptions.validIds) ? reconcileOptions.validIds : []);
+      existing = existing.filter((r: any) => {
+        if (r.fonte_planilha_id !== reconcileOptions.spreadsheetId) return true;
+        if (r.fonte_aba && !tabSet.has(r.fonte_aba)) return true;
+        return validSet.has(r.id);
+      });
+    }
+
+    const map = new Map<string, any>(existing.map((r: any) => [r.id, r]));
+    for (const rec of records) {
+      if (rec && rec.id) {
+        map.set(rec.id, { ...(map.get(rec.id) || {}), ...rec });
+      }
+    }
+    const next = Array.from(map.values());
+    saveRegistrosDestaqueToDisk(next);
+    res.json({ success: true, count: next.length });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.delete('/api/registros-destaque/:id', (req, res) => {
+  try {
+    const { id } = req.params;
+    const existing = loadRegistrosDestaqueFromDisk();
+    const next = existing.filter((r: any) => r.id !== id);
+    saveRegistrosDestaqueToDisk(next);
+    res.json({ success: true, count: next.length });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/sheets-config', (_req, res) => {
+  try {
+    const cfg = loadSheetsConfigFromDisk();
+    res.json(cfg);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.post('/api/sheets-config', (req, res) => {
+  try {
+    const cfg = req.body;
+    if (!cfg || typeof cfg !== 'object') {
+      res.status(400).json({ error: 'Configuração inválida.' });
+      return;
+    }
+    saveSheetsConfigToDisk(cfg);
+    res.json({ success: true });
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
 
 // ==========================================
 // VITE CLIENT MIDDLEWARE & ROUTING INTEGRATION

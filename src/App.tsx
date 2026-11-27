@@ -49,13 +49,15 @@ import {
   Lock,
   Unlock,
   KeyRound,
-  ShieldCheck
+  ShieldCheck,
+  FileSpreadsheet
 } from 'lucide-react';
 import TacticalMap from './components/TacticalMap';
 import { TacticalGangSidebar } from './components/TacticalGangSidebar';
 import NetworkGraph from './components/NetworkGraph';
 import Logo35BPM from './components/Logo35BPM';
 import { OrcrimWindow } from './components/OrcrimWindow';
+import { HighlightRecordsWindow } from './components/HighlightRecordsWindow';
 import FacialRecognitionModule from './components/FacialRecognitionModule';
 import OccurrencePickerFromSuspects from './components/OccurrencePickerFromSuspects';
 import { LinkSuspectToOccurrenceModal } from './components/LinkSuspectToOccurrenceModal';
@@ -95,7 +97,7 @@ import {
 } from './services/firebaseSync';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<'map' | 'network' | 'ai' | 'db' | 'orcrim'>('map');
+  const [activeTab, setActiveTab] = useState<'map' | 'network' | 'ai' | 'db' | 'orcrim' | 'destaques'>('map');
 
 
   // Unified application state
@@ -165,14 +167,16 @@ export default function App() {
   const [intelligenceResult, setIntelligenceResult] = useState<IntelligenceAnalysisResult | null>(null);
   const [intelligenceError, setIntelligenceError] = useState<string | null>(null);
 
-  // Dedicated Physical, Tattoos, Scars, Vehicle & Territorial filters for Intelligence Triage
+  // Dedicated Physical, Tattoos, Scars, Height, Weapons, Vehicle & Territorial filters for Intelligence Triage
   const [showPhysicalFilters, setShowPhysicalFilters] = useState(false);
+  const [triageEvidenceImage, setTriageEvidenceImage] = useState<string | null>(null);
   const [intelligenceFilters, setIntelligenceFilters] = useState<{
     tatuagens: string;
     cicatrizes: string;
     sinais_particulares: string;
     cor_pele: string;
     compleicao: string;
+    altura_faixa: string;
     veiculo: string;
     armas: string;
     bairro: string;
@@ -183,22 +187,58 @@ export default function App() {
     sinais_particulares: '',
     cor_pele: '',
     compleicao: '',
+    altura_faixa: '',
     veiculo: '',
     armas: '',
     bairro: '',
     faccao: '',
   });
 
-  const activeFiltersCount = (Object.values(intelligenceFilters) as string[]).filter(v => Boolean(v && v.trim())).length;
+  const activeFiltersCount =
+    (Object.values(intelligenceFilters) as string[]).filter(v => Boolean(v && v.trim())).length +
+    (triageEvidenceImage ? 1 : 0);
+
+  const handleTriageEvidenceUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const rawUrl = ev.target?.result as string;
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1024;
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            setTriageEvidenceImage(canvas.toDataURL('image/jpeg', 0.88));
+            return;
+          }
+        } catch {
+          // fallback to raw
+        }
+        setTriageEvidenceImage(rawUrl);
+      };
+      img.onerror = () => setTriageEvidenceImage(rawUrl);
+      img.src = rawUrl;
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleResetIntelligence = () => {
     setNarrativeInput('');
+    setTriageEvidenceImage(null);
     setIntelligenceFilters({
       tatuagens: '',
       cicatrizes: '',
       sinais_particulares: '',
       cor_pele: '',
       compleicao: '',
+      altura_faixa: '',
       veiculo: '',
       armas: '',
       bairro: '',
@@ -578,30 +618,61 @@ export default function App() {
   const fetchTelemetry = async () => {
     loadGangAreasState();
     try {
-      const [resS, resO, resA] = await Promise.all([
+      const [resS, resO, resA, resLinks] = await Promise.all([
         fetch('/api/infratores').catch(() => null),
         fetch('/api/ocorrencias').catch(() => null),
         fetch('/api/enderecos').catch(() => null),
+        fetch('/api/infrator-ocorrencias').catch(() => null),
       ]);
 
       if (resS && resO && resA && resS.ok && resO.ok && resA.ok) {
         const listS = await resS.json();
         const listO = await resO.json();
         const listA = await resA.json();
+        const listLinks = resLinks && resLinks.ok ? await resLinks.json().catch(() => []) : [];
 
         if (Array.isArray(listS) && listS.length > 0) {
           db.infratores = listS;
-          const { unique: uniqueA } = deduplicateAddresses(listA);
-          db.enderecos_atuacao = uniqueA;
-          db.ocorrencias_criminais = listO;
+          const fisicasList = listS
+            .filter((i: any) => i && i.fisicas)
+            .map((i: any) => i.fisicas);
+          if (fisicasList.length > 0) {
+            db.caracteristicas_fisicas = fisicasList;
+          }
 
-          setSuspects(listS);
-          setOccurrences(listO);
-          setAddresses(uniqueA);
+          const { unique: uniqueA } = deduplicateAddresses(Array.isArray(listA) ? listA : []);
+          db.enderecos_atuacao = uniqueA;
+          db.ocorrencias_criminais = Array.isArray(listO) ? listO : [];
+
+          if (Array.isArray(listLinks) && listLinks.length > 0) {
+            db.infrator_ocorrencia = listLinks;
+          } else if (Array.isArray(listO)) {
+            const reconstructed: any[] = [];
+            for (const oc of listO) {
+              if (Array.isArray(oc?.envolvidos)) {
+                for (const env of oc.envolvidos) {
+                  if (env?.id && oc.id) {
+                    reconstructed.push({
+                      infrator_id: env.id,
+                      ocorrencia_id: oc.id,
+                      papel_no_crime: env.papel || 'Autor',
+                    });
+                  }
+                }
+              }
+            }
+            if (reconstructed.length > 0) {
+              db.infrator_ocorrencia = reconstructed;
+            }
+          }
+
+          setSuspects([...listS]);
+          setOccurrences([...db.ocorrencias_criminais]);
+          setAddresses([...uniqueA]);
 
           setTotalSuspects(listS.length);
           setActiveWarrants(listS.filter((s: any) => s.status_mandado_prisao).length);
-          setTotalIncidents(listO.length);
+          setTotalIncidents(db.ocorrencias_criminais.length);
           return;
         }
       }
@@ -741,9 +812,10 @@ export default function App() {
     const activeFilters = customFilters !== undefined ? customFilters : intelligenceFilters;
     const hasNarrative = Boolean(textToAnalyze && textToAnalyze.trim() !== '');
     const hasFilters = (Object.values(activeFilters) as string[]).some(v => Boolean(v && v.trim()));
+    const hasEvidenceImg = Boolean(triageEvidenceImage);
 
-    if (!hasNarrative && !hasFilters) {
-      setIntelligenceError('Insira o relato do fato policial ou selecione filtros de características físicas, tatuagens, cicatrizes ou veículos.');
+    if (!hasNarrative && !hasFilters && !hasEvidenceImg) {
+      setIntelligenceError('Insira o relato do fato policial, selecione filtros característicos ou anexe uma foto de evidência (tatuagem, suspeito ou veículo).');
       return;
     }
 
@@ -767,7 +839,8 @@ export default function App() {
             lat: selectedCoords?.lat,
             lng: selectedCoords?.lng,
             radius_km: searchRadius,
-            filters: activeFilters
+            filters: activeFilters,
+            evidence_image: triageEvidenceImage || undefined,
           }),
         });
 
@@ -2810,6 +2883,24 @@ export default function App() {
             <Database className="w-3.5 h-3.5" />
             Banco de Investigados
           </button>
+          <button
+            onClick={() => setActiveTab('destaques')}
+            className={`px-4 py-1.5 rounded text-xs uppercase tracking-wider transition-all duration-200 flex items-center gap-2 cursor-pointer ${
+              activeTab === 'destaques'
+                ? 'bg-emerald-600 text-black font-extrabold shadow-md shadow-emerald-500/20'
+                : 'text-[#8E9BAE] hover:text-[#F3EEE4] hover:bg-[#171E2D] border border-transparent hover:border-emerald-600/40'
+            }`}
+          >
+            <FileSpreadsheet className={`w-3.5 h-3.5 ${activeTab === 'destaques' ? 'text-black' : 'text-emerald-400'}`} />
+            <span>Registros de Destaque</span>
+            <span className={`px-1.5 py-0.2 text-[8px] rounded font-black border ${
+              activeTab === 'destaques'
+                ? 'bg-black/20 text-black border-black/30'
+                : 'bg-emerald-950 text-emerald-300 border-emerald-700/80'
+            }`}>
+              SHEETS
+            </span>
+          </button>
         </nav>
 
 
@@ -3001,16 +3092,30 @@ export default function App() {
 
                 <div className="text-[10px] text-zinc-400 flex items-center gap-2 px-2">
                   <Sparkles className="w-3 h-3 text-amber-400" />
-                  <span>Motor Forense Multimodal // Gemini 3.7 Vision & Flash</span>
+                  <span>Motor Forense Multimodal // Inteligência Policial</span>
                 </div>
               </div>
 
               {aiMode === 'facial' ? (
                 <FacialRecognitionModule
+                  suspects={suspects}
                   onSelectSuspectForDetail={(suspect) => handleViewSuspectDetail(suspect.id)}
                   onLocateOnMap={(coords) => {
                     setSelectedCoords(coords);
                     setActiveTab('map');
+                  }}
+                  onTransferToNarrativeTriage={(biometricSummary, extractedFilters) => {
+                    const nextFilters = {
+                      ...intelligenceFilters,
+                      cor_pele: extractedFilters.cor_pele || intelligenceFilters.cor_pele,
+                      tatuagens: extractedFilters.tatuagens || intelligenceFilters.tatuagens,
+                      sinais_particulares: extractedFilters.sinais_particulares || intelligenceFilters.sinais_particulares,
+                    };
+                    setNarrativeInput(biometricSummary);
+                    setIntelligenceFilters(nextFilters);
+                    setShowPhysicalFilters(true);
+                    setAiMode('narrative');
+                    handleRunIntelligenceAnalysis(biometricSummary, nextFilters);
                   }}
                 />
               ) : (
@@ -3034,7 +3139,7 @@ export default function App() {
                           <span>Nova Consulta / Limpar</span>
                         </button>
                         <span className="text-[9px] font-mono text-amber-400 bg-amber-950/30 border border-amber-800/40 px-2 py-0.5 rounded font-bold">
-                          GEMINI 3.8 FLASH + MOTOR HEURÍSTICO FORENSE
+                          IA MULTIMODAL + MOTOR HEURÍSTICO FORENSE
                         </span>
                       </div>
                     </div>
@@ -3240,6 +3345,51 @@ export default function App() {
                                 </select>
                               </div>
 
+                              {/* Estatura / Altura Estimada */}
+                              <div>
+                                <label className="block text-[10px] text-zinc-400 uppercase font-bold mb-1">
+                                  Estatura / Altura Estimada
+                                </label>
+                                <select
+                                  value={intelligenceFilters.altura_faixa}
+                                  onChange={(e) => setIntelligenceFilters({ ...intelligenceFilters, altura_faixa: e.target.value })}
+                                  className="w-full bg-[#0F0F12] border border-zinc-800 text-zinc-200 text-xs px-2.5 py-1.5 rounded focus:border-amber-500 focus:outline-none"
+                                >
+                                  <option value="">Qualquer estatura</option>
+                                  <option value="Baixo (< 1,68m)">Baixo (&lt; 1,68m)</option>
+                                  <option value="Médio (1,68m - 1,78m)">Médio (1,68m – 1,78m)</option>
+                                  <option value="Alto (> 1,78m)">Alto (&gt; 1,78m)</option>
+                                </select>
+                              </div>
+
+                              {/* Armas Empregadas */}
+                              <div>
+                                <label className="block text-[10px] text-zinc-400 uppercase font-bold mb-1">
+                                  Armas / Calibre Empregado
+                                </label>
+                                <input
+                                  type="text"
+                                  value={intelligenceFilters.armas}
+                                  onChange={(e) => setIntelligenceFilters({ ...intelligenceFilters, armas: e.target.value })}
+                                  placeholder="Ex: Pistola 9mm, .380, Revólver .38, Fuzil..."
+                                  className="w-full bg-[#0F0F12] border border-zinc-800 text-zinc-200 text-xs px-2.5 py-1.5 rounded focus:border-amber-500 focus:outline-none"
+                                />
+                              </div>
+
+                              {/* Sinais Particulares */}
+                              <div>
+                                <label className="block text-[10px] text-zinc-400 uppercase font-bold mb-1">
+                                  Sinais Particulares / Cabelo / Barba
+                                </label>
+                                <input
+                                  type="text"
+                                  value={intelligenceFilters.sinais_particulares}
+                                  onChange={(e) => setIntelligenceFilters({ ...intelligenceFilters, sinais_particulares: e.target.value })}
+                                  placeholder="Ex: Careca, cabelo descolorido, dente de ouro, manco..."
+                                  className="w-full bg-[#0F0F12] border border-zinc-800 text-zinc-200 text-xs px-2.5 py-1.5 rounded focus:border-amber-500 focus:outline-none"
+                                />
+                              </div>
+
                               {/* Gangue / Facção */}
                               <div className="md:col-span-2 lg:col-span-3">
                                 <label className="block text-[10px] text-zinc-400 uppercase font-bold mb-1">
@@ -3266,17 +3416,21 @@ export default function App() {
                                   {activeFiltersCount > 0 && (
                                     <button
                                       type="button"
-                                      onClick={() => setIntelligenceFilters({
-                                        tatuagens: '',
-                                        cicatrizes: '',
-                                        sinais_particulares: '',
-                                        cor_pele: '',
-                                        compleicao: '',
-                                        veiculo: '',
-                                        armas: '',
-                                        bairro: '',
-                                        faccao: '',
-                                      })}
+                                      onClick={() => {
+                                        setTriageEvidenceImage(null);
+                                        setIntelligenceFilters({
+                                          tatuagens: '',
+                                          cicatrizes: '',
+                                          sinais_particulares: '',
+                                          cor_pele: '',
+                                          compleicao: '',
+                                          altura_faixa: '',
+                                          veiculo: '',
+                                          armas: '',
+                                          bairro: '',
+                                          faccao: '',
+                                        });
+                                      }}
                                       className="text-[10px] text-red-400 hover:text-red-300 underline cursor-pointer ml-auto"
                                     >
                                       Limpar Filtros
@@ -3287,6 +3441,55 @@ export default function App() {
                             </div>
                           </div>
                         )}
+                      </div>
+
+                      {/* Optional Multimodal Visual Evidence Attachment inside Narrative Triage */}
+                      <div className="bg-[#0A0A0B] border border-zinc-800 rounded p-3 flex flex-wrap items-center justify-between gap-3 font-mono">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="p-2 rounded bg-cyan-950/40 border border-cyan-800/50 text-cyan-400 flex-shrink-0">
+                            <Camera className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <span className="text-[11px] font-bold text-zinc-200 uppercase block">
+                              Evidência Visual Complementar (Opcional — Tatuagem / Rosto / Veículo / CCTV)
+                            </span>
+                            <span className="text-[10px] text-zinc-500 font-sans block">
+                              Anexe uma foto para que a IA extraia indícios visuais e cruze junto à narrativa do B.O.
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {triageEvidenceImage ? (
+                            <div className="flex items-center gap-2 bg-zinc-900 border border-cyan-500/50 rounded p-1.5">
+                              <img
+                                src={triageEvidenceImage}
+                                alt="Evidência anexa"
+                                className="w-10 h-10 object-cover rounded"
+                              />
+                              <span className="text-[10px] text-cyan-300 font-bold">Foto Anexada</span>
+                              <button
+                                type="button"
+                                onClick={() => setTriageEvidenceImage(null)}
+                                className="p-1 bg-zinc-800 hover:bg-red-600 text-zinc-200 rounded cursor-pointer"
+                                title="Remover evidência visual"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ) : (
+                            <label className="px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 hover:border-cyan-500/60 text-cyan-300 text-[10px] font-bold uppercase rounded flex items-center gap-1.5 transition cursor-pointer">
+                              <Upload className="w-3.5 h-3.5" />
+                              <span>Anexar Foto / Evidência</span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                onChange={handleTriageEvidenceUpload}
+                                className="hidden"
+                              />
+                            </label>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -3410,12 +3613,19 @@ export default function App() {
                     <div className="space-y-6">
                       {/* Sub-header with Reset Consultation Button */}
                       <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0F0F12] border border-zinc-800 p-2.5 rounded font-mono text-xs">
-                        <div className="flex items-center gap-2 text-zinc-300">
+                        <div className="flex flex-wrap items-center gap-2 text-zinc-300">
                           <CheckCircle className="w-4 h-4 text-emerald-400" />
                           <span className="font-bold">Cruzamento Concluído:</span>
                           <span className="text-zinc-400">
                             {intelligenceResult.cruzamento_suspeitos?.length || 0} suspeito(s) compatibilizado(s)
                           </span>
+                          {intelligenceResult.motor_utilizado && (
+                            <span className="text-[9px] px-2 py-0.5 rounded bg-cyan-950/50 border border-cyan-700/60 text-cyan-300 font-bold">
+                              {intelligenceResult.motor_utilizado === 'IA_MULTIMODAL_FORENSE'
+                                ? 'IA MULTIMODAL FORENSE (5 EIXOS)'
+                                : 'MOTOR HEURÍSTICO LOCAL (5 EIXOS)'}
+                            </span>
+                          )}
                         </div>
                         <button
                           onClick={handleResetIntelligence}
@@ -3425,6 +3635,21 @@ export default function App() {
                           <span>Fazer Nova Consulta</span>
                         </button>
                       </div>
+
+                      {/* Visual Evidence Analysis Banner if photo was attached */}
+                      {intelligenceResult.analise_evidencia_visual && intelligenceResult.analise_evidencia_visual.trim() !== '' && (
+                        <div className="bg-cyan-950/25 border border-cyan-800/60 rounded p-4 font-mono flex items-start gap-3">
+                          <Camera className="w-5 h-5 text-cyan-400 flex-shrink-0 mt-0.5" />
+                          <div className="space-y-1">
+                            <span className="text-[10px] text-cyan-400 uppercase font-bold tracking-wider block">
+                              Perícia da Evidência Visual Anexa (Integrada ao Cruzamento)
+                            </span>
+                            <p className="text-xs font-sans text-zinc-200 leading-relaxed">
+                              {intelligenceResult.analise_evidencia_visual}
+                            </p>
+                          </div>
+                        </div>
+                      )}
 
                       {/* Alert Banner: Alerta de Reincidência no Perímetro */}
                       {intelligenceResult.alerta_reincidencia_perimetro && (
@@ -3645,6 +3870,41 @@ export default function App() {
                               </div>
                             </div>
 
+                            {/* 5-Axis Precision Subscores */}
+                            {item.subscores_caracteristicos && (
+                              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 bg-[#0F0F12] p-2.5 rounded border border-zinc-800/80">
+                                {[
+                                  { label: 'Físico / Biotipo', val: item.subscores_caracteristicos.fisico_biotipo },
+                                  { label: 'Tatuag. / Marcas', val: item.subscores_caracteristicos.tatuagens_cicatrizes },
+                                  { label: 'Território / Rota', val: item.subscores_caracteristicos.territorio_rota },
+                                  { label: 'Modus Operandi', val: item.subscores_caracteristicos.modus_operandi_reincidencia },
+                                  { label: 'Facção / Vínculos', val: item.subscores_caracteristicos.vinculos_faccao },
+                                ].map((axis) => {
+                                  const pct = Math.max(0, Math.min(100, Math.round(axis.val || 0)));
+                                  return (
+                                    <div key={axis.label} className="space-y-1">
+                                      <div className="flex justify-between text-[9px]">
+                                        <span className="text-zinc-400 truncate">{axis.label}</span>
+                                        <span className="text-zinc-200 font-bold">{pct}%</span>
+                                      </div>
+                                      <div className="w-full h-1.5 bg-zinc-900 rounded overflow-hidden">
+                                        <div
+                                          className={`h-full rounded ${
+                                            pct >= 70
+                                              ? 'bg-emerald-500'
+                                              : pct >= 40
+                                              ? 'bg-amber-500'
+                                              : 'bg-zinc-700'
+                                          }`}
+                                          style={{ width: `${pct}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
                             {/* Fatores Convergentes & Divergentes */}
                             <div className="space-y-2">
                               {item.fatores_convergentes && item.fatores_convergentes.length > 0 && (
@@ -3743,6 +4003,56 @@ export default function App() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Correlated Highlight Records from synced Google Sheets */}
+                  {intelligenceResult.registros_destaque_correlatos &&
+                    intelligenceResult.registros_destaque_correlatos.length > 0 && (
+                      <div className="bg-[#0F0F12] border border-zinc-800 rounded p-5 shadow-2xl tactical-corner font-mono space-y-3">
+                        <div className="flex items-center justify-between border-b border-zinc-800 pb-2.5">
+                          <div className="flex items-center gap-2">
+                            <FileSpreadsheet className="w-4 h-4 text-emerald-400" />
+                            <h4 className="font-bold text-zinc-100 text-xs uppercase tracking-wider">
+                              Ocorrências Correlatas nos Registros de Destaque ({intelligenceResult.registros_destaque_correlatos.length})
+                            </h4>
+                          </div>
+                          <span className="text-[9px] bg-emerald-950/50 border border-emerald-800/60 text-emerald-300 px-2 py-0.5 rounded font-bold">
+                            CRUZAMENTO GOOGLE SHEETS 35º BPM
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                          {intelligenceResult.registros_destaque_correlatos.map((reg) => (
+                            <div
+                              key={reg.id}
+                              className="bg-[#0A0A0B] border border-zinc-800 rounded p-3 space-y-1.5 text-xs"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-black text-amber-400 truncate">
+                                  {reg.numero_bo || 'S/N'}
+                                </span>
+                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-cyan-300 font-bold">
+                                  {reg.categoria}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-200 font-sans font-semibold line-clamp-1">
+                                {reg.natureza_original}
+                              </p>
+                              <p className="text-[10px] text-zinc-400">
+                                {reg.bairro}{reg.logradouro ? ` • ${reg.logradouro}` : ''} ({reg.data_fato})
+                              </p>
+                              {reg.envolvidos_raw && (
+                                <p className="text-[10px] text-zinc-300 font-sans line-clamp-2">
+                                  Envolvidos: {reg.envolvidos_raw}
+                                </p>
+                              )}
+                              <div className="pt-1 border-t border-zinc-800/80 text-[10px] text-emerald-400 font-bold">
+                                {reg.motivo_correlacao}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                 </div>
               )}
 
@@ -7177,6 +7487,58 @@ export default function App() {
                 onRefreshSuspects={fetchTelemetry}
                 isAdmin={isAdmin}
                 onRequireAdmin={requireAdmin}
+              />
+            </motion.div>
+          )}
+
+          {/* ========================================================================= */}
+          {/* BANCO DE REGISTROS POLICIAIS DE DESTAQUE (GOOGLE SHEETS) */}
+          {/* ========================================================================= */}
+          {activeTab === 'destaques' && (
+            <motion.div
+              key="destaques-tab"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.2 }}
+            >
+              <HighlightRecordsWindow
+                suspects={suspects}
+                occurrences={occurrences}
+                addresses={addresses}
+                gangAreas={gangAreas}
+                isAdmin={isAdmin}
+                onRequireAdmin={requireAdmin}
+                onRefreshTelemetry={fetchTelemetry}
+                onSelectSuspect={handleViewSuspectDetail}
+                onSendToTriageAI={(narrative) => {
+                  setAiMode('narrative');
+                  setNarrativeInput(narrative);
+                  setActiveTab('ai');
+                }}
+                onQuickCreateSuspect={(prefill) => {
+                  requireAdmin('Cadastrar Infrator Detectado nos Destaques', () => {
+                    setEditingSuspectId(null);
+                    setNewSuspectForm((prev) => ({
+                      ...prev,
+                      nome_completo: prefill.nome_completo,
+                      vulgo: '',
+                    }));
+                    if (prefill.numero_bo) {
+                      setSuspectNewOcData((prev) => ({
+                        ...prev,
+                        numero_bo: prefill.numero_bo || prev.numero_bo,
+                        tipificacao_penal: prefill.tipificacao || prev.tipificacao_penal,
+                      }));
+                    }
+                    setIsAddingSuspect(true);
+                    setActiveTab('db');
+                  });
+                }}
+                onFocusMapCoords={(coords) => {
+                  handleMapCoordinatePick(coords);
+                  setActiveTab('map');
+                }}
               />
             </motion.div>
           )}

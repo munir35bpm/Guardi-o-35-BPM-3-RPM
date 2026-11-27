@@ -16,7 +16,9 @@ import {
   InfratorOcorrencia,
   VinculoComparsa,
   GangAreaZone,
-  OrcrimData
+  OrcrimData,
+  RegistroPolicialDestaque,
+  GoogleSheetsSyncConfig
 } from '../types';
 import { db } from '../backend/db';
 
@@ -29,6 +31,8 @@ export const COLLECTIONS = {
   VINCULOS_COMPARSAS: 'vinculos_comparsas',
   GANG_AREAS: 'gang_areas',
   ORCRIM_ORGANOGRAMAS: 'orcrim_organogramas',
+  REGISTROS_DESTAQUE: 'registros_destaque',
+  SYSTEM_CONFIG: 'system_config',
 };
 
 // Helper to recursively remove undefined fields and convert invalid structures for Firestore
@@ -499,24 +503,285 @@ export async function removeOrcrimOrganograma(id: string): Promise<void> {
 }
 
 // ==========================================
+// REGISTROS POLICIAIS DE DESTAQUE (GOOGLE SHEETS)
+// ==========================================
+
+const destaquesListeners = new Set<(records: RegistroPolicialDestaque[]) => void>();
+
+function notifyDestaquesListeners(records: RegistroPolicialDestaque[]) {
+  destaquesListeners.forEach((cb) => {
+    try {
+      cb(records);
+    } catch {
+      // ignore listener error
+    }
+  });
+}
+
+async function fetchRegistrosDestaqueFromApi(): Promise<RegistroPolicialDestaque[] | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const res = await fetch('/api/registros-destaque');
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) return data as RegistroPolicialDestaque[];
+    }
+  } catch {
+    // fallback to Firestore
+  }
+  return null;
+}
+
+export async function fetchRegistrosDestaque(): Promise<RegistroPolicialDestaque[]> {
+  const apiList = await fetchRegistrosDestaqueFromApi();
+  if (apiList && apiList.length > 0) return apiList;
+
+  try {
+    const colRef = collection(firestore, COLLECTIONS.REGISTROS_DESTAQUE);
+    const snapshot = await Promise.race([
+      getDocs(colRef),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+    ]);
+    if (snapshot) {
+      const list: RegistroPolicialDestaque[] = [];
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data() as RegistroPolicialDestaque;
+        if (data) {
+          list.push({ ...data, id: data.id || docSnap.id });
+        }
+      });
+      if (list.length > 0) return list;
+    }
+  } catch (error) {
+    console.warn('Erro ao buscar registros de destaque do Firestore:', error);
+  }
+  return apiList || [];
+}
+
+export async function saveRegistroDestaque(record: RegistroPolicialDestaque): Promise<void> {
+  const sanitized = sanitizeForFirestore(record);
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch('/api/registros-destaque', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sanitized),
+      });
+      if (res.ok) {
+        const updated = await fetchRegistrosDestaqueFromApi();
+        if (updated) notifyDestaquesListeners(updated);
+      }
+    } catch (err) {
+      console.warn('Erro ao salvar registro de destaque na API local:', err);
+    }
+  }
+
+  // Non-blocking mirror to Firestore
+  const docRef = doc(firestore, COLLECTIONS.REGISTROS_DESTAQUE, record.id);
+  setDoc(docRef, sanitized, { merge: true }).catch(() => null);
+}
+
+export async function saveRegistrosDestaqueBatch(
+  records: RegistroPolicialDestaque[],
+  replaceSpreadsheetId?: string,
+  reconcileOptions?: {
+    spreadsheetId: string;
+    syncedTabs: string[];
+    validIds: Set<string>;
+  }
+): Promise<void> {
+  const safeRecords = records.map((rec) =>
+    rec.resumo_fato && rec.resumo_fato.length > 80000
+      ? { ...rec, resumo_fato: rec.resumo_fato.slice(0, 80000) + '...' }
+      : rec
+  );
+
+  // 1. Primary durable persistence via Express backend (/api/registros-destaque/batch)
+  if (typeof window !== 'undefined') {
+    const res = await fetch('/api/registros-destaque/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        records: safeRecords.map((r) => sanitizeForFirestore(r)),
+        replaceSpreadsheetId,
+        reconcileOptions: reconcileOptions
+          ? {
+              spreadsheetId: reconcileOptions.spreadsheetId,
+              syncedTabs: reconcileOptions.syncedTabs,
+              validIds: Array.from(reconcileOptions.validIds),
+            }
+          : undefined,
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Falha ao gravar registros no banco: ${errText || res.statusText}`);
+    }
+    const updated = await fetchRegistrosDestaqueFromApi();
+    if (updated) notifyDestaquesListeners(updated);
+  }
+
+  // 2. Non-blocking mirror to Firestore (never blocks or fails sync if Firestore API is disabled)
+  (async () => {
+    try {
+      for (let i = 0; i < safeRecords.length; i += 100) {
+        const chunk = safeRecords.slice(i, i + 100);
+        const batch = writeBatch(firestore);
+        chunk.forEach((safeRec) => {
+          const docRef = doc(firestore, COLLECTIONS.REGISTROS_DESTAQUE, safeRec.id);
+          batch.set(docRef, sanitizeForFirestore(safeRec), { merge: true });
+        });
+        await batch.commit();
+      }
+    } catch {
+      // ignore if Firestore is unavailable
+    }
+  })();
+}
+
+export async function removeRegistroDestaque(id: string): Promise<void> {
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch(`/api/registros-destaque/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      if (res.ok) {
+        const updated = await fetchRegistrosDestaqueFromApi();
+        if (updated) notifyDestaquesListeners(updated);
+      }
+    } catch (err) {
+      console.warn('Erro ao remover registro de destaque da API local:', err);
+    }
+  }
+
+  const docRef = doc(firestore, COLLECTIONS.REGISTROS_DESTAQUE, id);
+  deleteDoc(docRef).catch(() => null);
+}
+
+export function subscribeToRegistrosDestaque(
+  onUpdate: (records: RegistroPolicialDestaque[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  let active = true;
+  let hasApiData = false;
+
+  const listener = (records: RegistroPolicialDestaque[]) => {
+    if (active) {
+      hasApiData = true;
+      onUpdate(records);
+    }
+  };
+  destaquesListeners.add(listener);
+
+  // Immediately hydrate from backend API
+  fetchRegistrosDestaqueFromApi().then((list) => {
+    if (!active) return;
+    if (list) {
+      hasApiData = true;
+      onUpdate(list);
+    }
+  });
+
+  // Also listen to Firestore when available, without letting empty offline snapshots wipe API data
+  const unsubFirestore = onSnapshot(
+    collection(firestore, COLLECTIONS.REGISTROS_DESTAQUE),
+    (snap) => {
+      if (!active) return;
+      if (snap.metadata.fromCache && snap.empty) return;
+      const list: RegistroPolicialDestaque[] = [];
+      snap.forEach((d) => {
+        const data = d.data() as RegistroPolicialDestaque;
+        if (data) {
+          list.push({ ...data, id: data.id || d.id });
+        }
+      });
+      if (list.length > 0 || !hasApiData) {
+        onUpdate(list);
+      }
+    },
+    (err) => {
+      console.warn('Firestore Registros Destaque onSnapshot error:', err);
+      if (!hasApiData && onError) onError(err);
+    }
+  );
+
+  return () => {
+    active = false;
+    destaquesListeners.delete(listener);
+    unsubFirestore();
+  };
+}
+
+export async function fetchGoogleSheetsConfig(): Promise<GoogleSheetsSyncConfig | null> {
+  if (typeof window !== 'undefined') {
+    try {
+      const res = await fetch('/api/sheets-config');
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.spreadsheetId) return data as GoogleSheetsSyncConfig;
+      }
+    } catch {
+      // fallback to Firestore
+    }
+  }
+  try {
+    const docRef = doc(firestore, COLLECTIONS.SYSTEM_CONFIG, 'sheets_destaques_config');
+    const snap = await Promise.race([
+      getDoc(docRef),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+    ]);
+    if (snap && snap.exists()) {
+      return snap.data() as GoogleSheetsSyncConfig;
+    }
+    return null;
+  } catch (error) {
+    console.warn('Erro ao carregar config do Google Sheets no Firestore:', error);
+    return null;
+  }
+}
+
+export async function saveGoogleSheetsConfig(config: GoogleSheetsSyncConfig): Promise<void> {
+  const sanitized = sanitizeForFirestore(config);
+  if (typeof window !== 'undefined') {
+    try {
+      await fetch('/api/sheets-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(sanitized),
+      });
+    } catch (error) {
+      console.warn('Erro ao salvar config do Google Sheets na API local:', error);
+    }
+  }
+  try {
+    const docRef = doc(firestore, COLLECTIONS.SYSTEM_CONFIG, 'sheets_destaques_config');
+    setDoc(docRef, sanitized, { merge: true }).catch(() => null);
+  } catch (error) {
+    console.warn('Erro ao salvar config do Google Sheets no Firestore:', error);
+  }
+}
+
+// ==========================================
 // REAL-TIME SYNC HELPER
 // ==========================================
 
 export function subscribeToDatabase(callbacks: {
-  onInfratoresChange?: (data: Infrator[]) => void;
-  onEnderecosChange?: (data: EnderecoAtuacao[]) => void;
-  onOcorrenciasChange?: (data: OcorrenciaCriminal[]) => void;
-  onInfratorOcorrenciasChange?: (data: InfratorOcorrencia[]) => void;
-  onGangAreasChange?: (data: GangAreaZone[]) => void;
-  onOrcrimChange?: (data: OrcrimData[]) => void;
+  onInfratoresChange?: (data: Infrator[], isFromServer?: boolean) => void;
+  onEnderecosChange?: (data: EnderecoAtuacao[], isFromServer?: boolean) => void;
+  onOcorrenciasChange?: (data: OcorrenciaCriminal[], isFromServer?: boolean) => void;
+  onInfratorOcorrenciasChange?: (data: InfratorOcorrencia[], isFromServer?: boolean) => void;
+  onGangAreasChange?: (data: GangAreaZone[], isFromServer?: boolean) => void;
+  onOrcrimChange?: (data: OrcrimData[], isFromServer?: boolean) => void;
 }) {
   const unsubs: (() => void)[] = [];
 
   if (callbacks.onInfratoresChange) {
     const unsub = onSnapshot(collection(firestore, COLLECTIONS.INFRATORES), (snap) => {
+      // Never wipe hydrated local/API suspects with an empty offline-cache snapshot
+      if (snap.metadata.fromCache && snap.empty) return;
       const list: Infrator[] = [];
       snap.forEach((d) => list.push(d.data() as Infrator));
-      callbacks.onInfratoresChange!(list);
+      callbacks.onInfratoresChange!(list, !snap.metadata.fromCache);
     }, (err) => {
       console.warn('Firestore Infratores onSnapshot error:', err);
     });
@@ -525,9 +790,10 @@ export function subscribeToDatabase(callbacks: {
 
   if (callbacks.onEnderecosChange) {
     const unsub = onSnapshot(collection(firestore, COLLECTIONS.ENDERECOS), (snap) => {
+      if (snap.metadata.fromCache && snap.empty) return;
       const list: EnderecoAtuacao[] = [];
       snap.forEach((d) => list.push(d.data() as EnderecoAtuacao));
-      callbacks.onEnderecosChange!(list);
+      callbacks.onEnderecosChange!(list, !snap.metadata.fromCache);
     }, (err) => {
       console.warn('Firestore Endereços onSnapshot error:', err);
     });
@@ -536,9 +802,10 @@ export function subscribeToDatabase(callbacks: {
 
   if (callbacks.onOcorrenciasChange) {
     const unsub = onSnapshot(collection(firestore, COLLECTIONS.OCORRENCIAS), (snap) => {
+      if (snap.metadata.fromCache && snap.empty) return;
       const list: OcorrenciaCriminal[] = [];
       snap.forEach((d) => list.push(d.data() as OcorrenciaCriminal));
-      callbacks.onOcorrenciasChange!(list);
+      callbacks.onOcorrenciasChange!(list, !snap.metadata.fromCache);
     }, (err) => {
       console.warn('Firestore Ocorrências onSnapshot error:', err);
     });
@@ -547,9 +814,10 @@ export function subscribeToDatabase(callbacks: {
 
   if (callbacks.onInfratorOcorrenciasChange) {
     const unsub = onSnapshot(collection(firestore, COLLECTIONS.VINCULOS_CRIMES), (snap) => {
+      if (snap.metadata.fromCache && snap.empty) return;
       const list: InfratorOcorrencia[] = [];
       snap.forEach((d) => list.push(d.data() as InfratorOcorrencia));
-      callbacks.onInfratorOcorrenciasChange!(list);
+      callbacks.onInfratorOcorrenciasChange!(list, !snap.metadata.fromCache);
     }, (err) => {
       console.warn('Firestore Infrator-Ocorrência onSnapshot error:', err);
     });
@@ -558,9 +826,10 @@ export function subscribeToDatabase(callbacks: {
 
   if (callbacks.onGangAreasChange) {
     const unsub = onSnapshot(collection(firestore, COLLECTIONS.GANG_AREAS), (snap) => {
+      if (snap.metadata.fromCache && snap.empty) return;
       const list: GangAreaZone[] = [];
       snap.forEach((d) => list.push(deserializeGangAreaFromFirestore(d.data())));
-      callbacks.onGangAreasChange!(list);
+      callbacks.onGangAreasChange!(list, !snap.metadata.fromCache);
     }, (err) => {
       console.warn('Firestore Gang Areas onSnapshot error:', err);
     });
@@ -569,6 +838,7 @@ export function subscribeToDatabase(callbacks: {
 
   if (callbacks.onOrcrimChange) {
     const unsub = onSnapshot(collection(firestore, COLLECTIONS.ORCRIM_ORGANOGRAMAS), (snap) => {
+      if (snap.metadata.fromCache && snap.empty) return;
       const list: OrcrimData[] = [];
       snap.forEach((d) => {
         const data = d.data() as OrcrimData;
@@ -579,7 +849,7 @@ export function subscribeToDatabase(callbacks: {
           });
         }
       });
-      callbacks.onOrcrimChange!(list);
+      callbacks.onOrcrimChange!(list, !snap.metadata.fromCache);
     }, (err) => {
       console.warn('Firestore ORCRIM Organogramas onSnapshot error:', err);
     });

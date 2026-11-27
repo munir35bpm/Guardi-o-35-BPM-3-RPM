@@ -1,4 +1,11 @@
-import { db } from '../backend/db';
+import { db } from '../backend/db.js';
+import type {
+  IntelligenceAnalysisResult,
+  SuspectWithDetails,
+  RegistroPolicialDestaque,
+  RegistroDestaqueCorrelato,
+  SubscoresCaracteristicos,
+} from '../types.js';
 
 export interface IntelligenceFilters {
   tatuagens?: string;
@@ -13,658 +20,1003 @@ export interface IntelligenceFilters {
   faccao?: string;
 }
 
-export interface IntelligenceAnalysisResult {
-  ocorrencia_processada: {
-    municipio: string;
-    bairro: string;
-    logradouro?: string;
-    tipificacao: string;
-    modus_operandi_resumo: string;
-    caracteristicas_declaradas: {
-      pele?: string;
-      altura?: string;
-      compleicao?: string;
-      vestimentas?: string;
-      sinais_particulares?: string;
-      tatuagens?: string;
-      cicatrizes?: string;
-      armas_veiculos?: string;
-      rota_fuga?: string;
-      desafetos_comparsas?: string;
-    };
-  };
-  cruzamento_suspeitos: Array<{
-    infrator_id: string;
-    nome_completo: string;
-    vulgo: string;
-    score_compatibilidade: number;
-    fatores_convergentes: string[];
-    fatores_divergentes: string[];
-    justificativa_analitica: string;
-    recomendacao_operacional: string;
-    suspect_details?: any;
-  }>;
-  alerta_reincidencia_perimetro: {
-    nivel_alerta: 'ALTO' | 'MEDIO' | 'BAIXO';
-    observacao: string;
-  };
-}
+const STOPWORDS = new Set([
+  'DE', 'DA', 'DO', 'DAS', 'DOS', 'EM', 'NO', 'NA', 'NOS', 'NAS', 'UM', 'UMA',
+  'UNS', 'UMAS', 'COM', 'SEM', 'POR', 'PARA', 'QUE', 'FOI', 'ERA', 'ESTAVA',
+  'POSSUI', 'TEM', 'TINHA', 'TIPO', 'COMO', 'ONDE', 'SEU', 'SUA', 'DOS', 'AOS',
+  'ENTRE', 'SOBRE', 'APOS', 'ANTES', 'DESDE', 'ATE', 'PELO', 'PELA', 'PELOS',
+  'PELAS', 'NAO', 'SIM', 'SER', 'TER', 'MAIS', 'MENOS', 'MUITO', 'POUCO',
+  'INDIVIDUO', 'SUSPEITO', 'AUTOR', 'HOMEM', 'RAPAZ', 'ELEMENTO', 'SUJEITO',
+  'MASCULINO', 'SEXO', 'COR', 'PELE', 'TATUAGEM', 'TATUAGENS', 'CICATRIZ',
+  'CICATRIZES', 'SINAL', 'SINAIS', 'ALTURA', 'APROXIMADA', 'CERCA', 'MEDIO',
+]);
 
-/**
- * Normalizes text for robust comparison (removes accents and casing)
- */
-function normalizeStr(str: string | undefined | null): string {
-  if (!str) return '';
-  return str
+// Rich Brazilian police forensic dictionaries
+const TATTOO_MOTIFS: Array<{ canonical: string; patterns: string[] }> = [
+  { canonical: 'PALHACO/CORINGA', patterns: ['PALHACO', 'CORINGA', 'CHUCKY', 'JOKER', 'CLOWN'] },
+  { canonical: 'CARPA/ORIENTAL', patterns: ['CARPA', 'DRAGAO', 'SAMURAI', 'GUEIXA', 'ORIENTAL', 'KOI'] },
+  { canonical: 'TEIA DE ARANHA', patterns: ['TEIA', 'ARANHA'] },
+  { canonical: 'CRUZ/RELIGIOSA', patterns: ['CRUZ', 'TERCO', 'CRUCIFIXO', 'JESUS', 'CRISTO', 'NOSSA SENHORA', 'SANTA', 'SANTO', 'ORACAO', 'SALMO', 'FE'] },
+  { canonical: 'CAVEIRA/MORTE', patterns: ['CAVEIRA', 'CRANIO', 'CEIFADOR', 'MORTE', 'ESQUELETO'] },
+  { canonical: 'ARMA/FUZIL', patterns: ['FUZIL', 'PISTOLA', 'REVOLVER', 'ARMA', 'METRALHADORA', 'AK', 'AR15', 'BALA', 'CARTUCHO'] },
+  { canonical: 'COROA/DIAMANTE', patterns: ['COROA', 'DIAMANTE', 'JOIA', 'CIFRAO', 'DINHEIRO', 'NOTAS', 'DOLAR'] },
+  { canonical: 'ESTRELA', patterns: ['ESTRELA', 'ESTRELAS'] },
+  { canonical: 'LAGRIMA/OLHO', patterns: ['LAGRIMA', 'LAGRIMAS', 'OLHO', 'OLHOS'] },
+  { canonical: 'ANIMAL/FERA', patterns: ['LEAO', 'LOBO', 'TIGRE', 'PANTERA', 'AGUIA', 'COBRA', 'SERPENTE', 'ESCORPIAO', 'PITBULL', 'TUBARAO', 'CORUJA'] },
+  { canonical: 'ROSA/FLOR', patterns: ['ROSA', 'FLOR', 'FLORES', 'LOTUS'] },
+  { canonical: 'ANJO/ASA', patterns: ['ANJO', 'ASA', 'ASAS', 'QUERUBIM', 'ARCANJO'] },
+  { canonical: 'TRIBAL/MAORI', patterns: ['TRIBAL', 'MAORI', 'FECHADO', 'FECHAMENTO', 'MANGA'] },
+  { canonical: 'ESCRITA/NOME', patterns: ['ESCRITA', 'ESCRITO', 'NOME', 'LETRAS', 'FRASE', 'DATA', 'INICIAIS', 'NUMERO', 'NUMEROS', 'CALIGRAFIA'] },
+  { canonical: 'RELOGIO/CARTA/JOGO', patterns: ['RELOGIO', 'AMPULHETA', 'CARTA', 'BARALHO', 'DADO', 'DADOS', 'MASCARA', 'CHORA AGORA', 'RI DEPOIS'] },
+  { canonical: 'FACCAO/SIGLA', patterns: ['1533', 'PCC', 'CV', 'TCP', 'ADA', 'VIDA LOKA', 'VIDA LOCA', 'TREM BALA', 'TDB'] },
+];
+
+const BODY_ZONES: Array<{ canonical: string; patterns: string[] }> = [
+  { canonical: 'PESCOCO/NUCA', patterns: ['PESCOCO', 'NUCA', 'GARGANTA', 'GOGÓ', 'GOGO'] },
+  { canonical: 'ROSTO/FACE', patterns: ['ROSTO', 'FACE', 'TESTA', 'BOCHECHA', 'SOBRANCELHA', 'OLHO', 'OLHOS', 'QUEIXO', 'MAXILAR', 'ORELHA'] },
+  { canonical: 'BRACO/ANTEBRACO', patterns: ['BRACO', 'BRACOS', 'ANTEBRACO', 'ANTEBRACOS', 'BICEPS', 'OMBRO', 'COTOVELO'] },
+  { canonical: 'MAO/DEDOS/PULSO', patterns: ['MAO', 'MAOS', 'DEDO', 'DEDOS', 'PULSO', 'PUNHO'] },
+  { canonical: 'PEITO/TORAX', patterns: ['PEITO', 'TORAX', 'ABDOMEN', 'BARRIGA', 'COSTELA', 'CLAVICULA'] },
+  { canonical: 'COSTAS', patterns: ['COSTAS', 'DORSO', 'OMBRO', 'LOMBAR'] },
+  { canonical: 'PERNA/PANTURRILHA', patterns: ['PERNA', 'PERNAS', 'COXA', 'CANELA', 'PANTURRILHA', 'BATATA', 'JOELHO', 'TORNOZELO', 'PE'] },
+];
+
+const SCAR_TYPES: Array<{ canonical: string; patterns: string[] }> = [
+  { canonical: 'PERFURAÇÃO/TIRO (PAF)', patterns: ['TIRO', 'PAF', 'BALA', 'DISPARO', 'PROJETIL', 'PERFURACAO'] },
+  { canonical: 'CORTE/FACA', patterns: ['CORTE', 'FACA', 'FACADA', 'LAMINA', 'NAVALHA', 'CIRURGIA', 'PONTOS'] },
+  { canonical: 'QUEIMADURA', patterns: ['QUEIMADURA', 'QUEIMADO', 'FOGO', 'ACIDO'] },
+  { canonical: 'ROSTO/SOBRANCELHA', patterns: ['ROSTO', 'FACE', 'SOBRANCELHA', 'TESTA', 'QUEIXO', 'LABIO', 'NARIZ', 'BOCHECHA'] },
+  { canonical: 'BRACO/MAO', patterns: ['BRACO', 'ANTEBRACO', 'MAO', 'DEDO', 'OMBRO'] },
+  { canonical: 'ABDOMEN/TORAX/COSTAS', patterns: ['ABDOMEN', 'BARRIGA', 'PEITO', 'TORAX', 'COSTAS', 'PESCOCO'] },
+  { canonical: 'PERNA/JOELHO', patterns: ['PERNA', 'COXA', 'JOELHO', 'CANELA', 'PE'] },
+];
+
+const PARTICULAR_SIGN_GROUPS: Array<{ canonical: string; patterns: string[] }> = [
+  { canonical: 'DENTE DE OURO/FALHA DENTÁRIA', patterns: ['DENTE DE OURO', 'DENTE', 'BANGUELO', 'FALHA NOS DENTES', 'APARELHO'] },
+  { canonical: 'CLADICAÇÃO/MANCO/MULETA', patterns: ['MANCO', 'MANCANDO', 'MULETA', 'DEFICIENCIA', 'PROTESE', 'CADEIRANTE'] },
+  { canonical: 'CALVÍCIE/CARECA', patterns: ['CARECA', 'CALVO', 'RASPADO', 'CABECA RASPADA'] },
+  { canonical: 'CABELO DESCOLORIDO/TRANÇA/DREAD', patterns: ['LOIRO', 'DESCOLORIDO', 'NEVOU', 'PLATINADO', 'DREAD', 'TRANCA', 'BLACK POWER', 'MOICANO', 'BIGODE', 'CAVANHAQUE', 'BARBA'] },
+  { canonical: 'PIERCING/BRINCO/ALARGADOR', patterns: ['BRINCO', 'PIERCING', 'ALARGADOR', 'ARGOLA'] },
+  { canonical: 'ESTRABISMO/OLHOS', patterns: ['VESGO', 'ESTRABICO', 'OLHO CLARO', 'OLHO VERDE', 'OLHO AZUL', 'OCULOS'] },
+  { canonical: 'VERRUGA/PINTA/MANCHA', patterns: ['VERRUGA', 'PINTA', 'MANCHA', 'SINAL NO ROSTO', 'VITILIGO'] },
+];
+
+function normalizeText(text: string): string {
+  if (!text) return '';
+  return text
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toUpperCase()
     .trim();
 }
 
-/**
- * Checks if query contains any of words
- */
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function hasAnyWord(text: string, words: string[]): boolean {
-  const normText = normalizeStr(text);
-  return words.some(w => normText.includes(normalizeStr(w)));
+  if (!text) return false;
+  return words.some((w) => {
+    const clean = normalizeText(w);
+    if (!clean) return false;
+    if (clean.includes(' ')) {
+      return text.includes(clean);
+    }
+    const regex = new RegExp(`(?:^|[^A-Z0-9])${escapeRegExp(clean)}(?:$|[^A-Z0-9])`);
+    return regex.test(text);
+  });
+}
+
+function extractSignificantTokens(text: string): string[] {
+  const norm = normalizeText(text);
+  if (!norm) return [];
+  const raw = norm.split(/[^A-Z0-9]+/).filter((t) => t.length >= 3 && !STOPWORDS.has(t));
+  return Array.from(new Set(raw));
+}
+
+function splitAliases(vulgo?: string): string[] {
+  if (!vulgo) return [];
+  return vulgo
+    .split(/[/,;|()]+/)
+    .map((part) => normalizeText(part))
+    .filter((part) => part.length >= 2 && part !== 'SEM VULGO' && part !== 'NAO INFORMADO');
+}
+
+function canonicalSkinTone(raw: string): 'NEGRA' | 'PARDA' | 'BRANCA' | '' {
+  const t = normalizeText(raw);
+  if (!t) return '';
+  if (hasAnyWord(t, ['PRETO', 'PRETA', 'NEGRO', 'NEGRA', 'ESCURO', 'ESCURA', 'RETINTO'])) return 'NEGRA';
+  if (hasAnyWord(t, ['PARDO', 'PARDA', 'MORENO', 'MORENA', 'MULATO', 'MULATA', 'TRIGUEIRO'])) return 'PARDA';
+  if (hasAnyWord(t, ['BRANCO', 'BRANCA', 'CLARO', 'CLARA', 'LOIRO', 'RUIVO'])) return 'BRANCA';
+  return '';
+}
+
+function canonicalComplexion(raw: string): 'DELGADA' | 'MEDIA' | 'ATLETICA' | 'ROBUSTA' | '' {
+  const t = normalizeText(raw);
+  if (!t) return '';
+  if (hasAnyWord(t, ['MAGRO', 'MAGRA', 'DELGADO', 'DELGADA', 'ESGUIO', 'FINO', 'MAGRICELA'])) return 'DELGADA';
+  if (hasAnyWord(t, ['ATLETICO', 'ATLETICA', 'FORTE', 'MUSCULOSO', 'MALHADO', 'DEFINIDO'])) return 'ATLETICA';
+  if (hasAnyWord(t, ['GORDO', 'GORDA', 'OBESO', 'OBESA', 'ROBUSTO', 'ROBUSTA', 'FORTE/OBESO', 'FORTE/ROBUSTO', 'CHEIO', 'FORTE E ALTO'])) return 'ROBUSTA';
+  if (hasAnyWord(t, ['MEDIO', 'MEDIA', 'MEDIANO', 'MEDIANA', 'NORMAL', 'REGULAR'])) return 'MEDIA';
+  return '';
+}
+
+function parseHeightMeters(rawText: string, alturaFaixa?: string): { exact?: number; range?: 'BAIXO' | 'MEDIO' | 'ALTO' } {
+  const combined = `${rawText || ''} ${alturaFaixa || ''}`;
+  const exactMatch = combined.match(/\b(1[.,][4-9]\d|2[.,][0-1]\d)\s*(?:M|METROS?)?\b/i);
+  if (exactMatch) {
+    const val = parseFloat(exactMatch[1].replace(',', '.'));
+    if (!Number.isNaN(val) && val >= 1.4 && val <= 2.2) {
+      return { exact: val };
+    }
+  }
+  const cmMatch = combined.match(/\b(1[4-9]\d|20\d)\s*CM\b/i);
+  if (cmMatch) {
+    const val = parseInt(cmMatch[1], 10) / 100;
+    return { exact: val };
+  }
+
+  const normFaixa = normalizeText(alturaFaixa || '');
+  if (normFaixa.includes('BAIXO')) return { range: 'BAIXO' };
+  if (normFaixa.includes('ALTO')) return { range: 'ALTO' };
+  if (normFaixa.includes('MEDIO') || normFaixa.includes('MEDIANA')) return { range: 'MEDIO' };
+
+  const norm = normalizeText(rawText || '');
+  if (hasAnyWord(norm, ['ESTATURA BAIXA', 'BAIXINHO', 'BAIXO'])) return { range: 'BAIXO' };
+  if (hasAnyWord(norm, ['ESTATURA ALTA', 'ALTÃO', 'ALTO'])) return { range: 'ALTO' };
+  if (hasAnyWord(norm, ['ESTATURA MEDIA', 'ALTURA MEDIA', 'MEDIANO'])) return { range: 'MEDIO' };
+  return {};
+}
+
+function extractMatchingGroups(text: string, groups: Array<{ canonical: string; patterns: string[] }>): string[] {
+  const norm = normalizeText(text);
+  if (!norm) return [];
+  const hits: string[] = [];
+  for (const g of groups) {
+    if (hasAnyWord(norm, g.patterns)) {
+      hits.push(g.canonical);
+    }
+  }
+  return hits;
+}
+
+function clamp(v: number, min = 0, max = 100): number {
+  return Math.max(min, Math.min(max, Math.round(v)));
 }
 
 /**
- * Robust Deterministic AI/Heuristic Intelligence Engine
- * Extracts crime details, cross-references suspects in memory by narrative AND/OR physical filters,
- * and generates risk alerts.
+ * High-precision deterministic criminal intelligence engine (35º BPM / PMMG).
+ * Cross-references narrative, structured physical/tattoo/scar/vehicle/weapon/territory filters,
+ * photo gallery descriptions, accomplice links, AND Google Sheets highlight records.
  */
 export function analyzeCrimeIntelligenceLocally(
   narrative: string,
-  candidatesList?: any[],
+  customSuspects?: SuspectWithDetails[],
   coords?: { lat: number; lng: number },
-  filters?: IntelligenceFilters
+  filters?: IntelligenceFilters,
+  registrosDestaque?: RegistroPolicialDestaque[]
 ): IntelligenceAnalysisResult {
-  const text = narrative || '';
-  const textNorm = normalizeStr(text);
+  const safeNarrative = narrative || '';
+  const normNarrative = normalizeText(safeNarrative);
 
-  // 1. Detect Crime Typification
-  let tipificacao = 'Ocorrência Policial Geral / Em Apuração';
-  if (/homic[ií]dio|assassin|matou|execut|perfura[çc][õo]es|morte|cad[aá]ver|corpo|perito.*óbito/i.test(text)) {
-    if (/tentad|tentativa|sobreviveu|socorrid/i.test(text)) {
-      tipificacao = 'Homicídio Tentado';
-    } else {
-      tipificacao = 'Homicídio Consumado';
-    }
-  } else if (/latroc[ií]nio|roubo seguido de morte/i.test(text)) {
-    tipificacao = 'Latrocínio (Roubo Seguido de Morte)';
-  } else if (/roubo de carga|caminh[aã]o|carga|intercept/i.test(text)) {
-    tipificacao = 'Roubo de Carga';
-  } else if (/roubo|assalto|subtra[ií]u|arma de fogo anunci|levou o ve[ií]culo|transeunte/i.test(text)) {
-    tipificacao = 'Roubo a Mão Armada (Art. 157)';
-  } else if (/tr[aá]fico|drogas|entorpecente|maconha|coca[ií]na|crack|boca de fumo|pinos|buchas/i.test(text)) {
-    tipificacao = 'Tráfico Ilícito de Drogas (Art. 33)';
-  } else if (/furto|arromb|subtra[ií]u sem viol/i.test(text)) {
-    tipificacao = 'Furto Qualificado (Art. 155)';
-  } else if (/amea[çc]a|jurou|disse que ia matar/i.test(text)) {
-    tipificacao = 'Ameaça / Coação no Curso do Processo';
-  } else if (/porte|posse|arma raspada|muni[çc][aã]o/i.test(text)) {
-    tipificacao = 'Porte Ilegal de Arma de Fogo';
+  const filterSummaryParts: string[] = [];
+  if (filters?.tatuagens) filterSummaryParts.push(`TATUAGEM: ${filters.tatuagens}`);
+  if (filters?.cicatrizes) filterSummaryParts.push(`CICATRIZ: ${filters.cicatrizes}`);
+  if (filters?.sinais_particulares) filterSummaryParts.push(`SINAIS: ${filters.sinais_particulares}`);
+  if (filters?.cor_pele) filterSummaryParts.push(`PELE: ${filters.cor_pele}`);
+  if (filters?.compleicao) filterSummaryParts.push(`COMPLEICAO: ${filters.compleicao}`);
+  if (filters?.altura_faixa) filterSummaryParts.push(`ALTURA: ${filters.altura_faixa}`);
+  if (filters?.veiculo) filterSummaryParts.push(`VEICULO: ${filters.veiculo}`);
+  if (filters?.armas) filterSummaryParts.push(`ARMAS: ${filters.armas}`);
+  if (filters?.bairro) filterSummaryParts.push(`BAIRRO: ${filters.bairro}`);
+  if (filters?.faccao) filterSummaryParts.push(`FACCAO: ${filters.faccao}`);
+
+  const fullText = normalizeText(`${safeNarrative} ${filterSummaryParts.join(' ')}`);
+
+  // 1. Tipificação Penal
+  let tipificacao = 'Fato Policial / Investigação em Triagem';
+  if (hasAnyWord(fullText, ['HOMICIDIO', 'SEM VIDA', 'MORTO', 'CADAVER', 'EXECUCAO', 'BALAS', 'PERFURACOES', 'TIROS', 'DISPAROS'])) {
+    tipificacao = 'Homicídio Consumado / Tentado (Art. 121 CP)';
+  } else if (hasAnyWord(fullText, ['CARGA', 'CAMINHAO', 'TELEVISORES', 'CARRETA', 'MERCADORIA'])) {
+    tipificacao = 'Roubo de Carga (Art. 157 §2º CP)';
+  } else if (hasAnyWord(fullText, ['ROUBO', 'ASSALTO', 'ASSALTARAM', 'ABORDADA', 'ABORDADO', 'TOMOU', 'SUBTRAIU MEDIANTE'])) {
+    tipificacao = 'Roubo a Mão Armada / Transeunte (Art. 157 CP)';
+  } else if (hasAnyWord(fullText, ['TRAFICO', 'DROGAS', 'COCAINA', 'CRACK', 'MACONHA', 'ENTORPECENTE', 'BOCA DE FUMO', 'PINOS', 'BUCHAS'])) {
+    tipificacao = 'Tráfico Ilícito de Entorpecentes (Art. 33 Lei 11.343/06)';
+  } else if (hasAnyWord(fullText, ['FURTO', 'ARROMBAMENTO', 'FURTOU', 'INVADIU'])) {
+    tipificacao = 'Furto Qualificado (Art. 155 CP)';
+  } else if (hasAnyWord(fullText, ['PORTE', 'POSSE', 'ARMA DE FOGO', 'PISTOLA', 'REVOLVER', 'FUZIL'])) {
+    tipificacao = 'Porte / Posse Ilegal de Arma de Fogo (Lei 10.826/03)';
+  } else if (hasAnyWord(fullText, ['RECEPTACAO', 'CLONADO', 'ADULTERADO', 'CHASSI'])) {
+    tipificacao = 'Receptação / Adulteração de Veículo (Art. 180 / 311 CP)';
   }
 
-  // 2. Extract Location
-  let municipio = 'Santa Luzia';
-  let bairro = filters?.bairro || 'Região do 35º BPM';
-  let logradouro = 'Via Pública / Local do Fato';
+  // 2. Localização (35º BPM - Santa Luzia/MG)
+  let municipio = 'Santa Luzia - MG';
+  let bairro = filters?.bairro || 'Não especificado no relato';
+  let logradouro = '';
 
-  // Specific regex to capture explicit "BAIRRO <NOME>"
-  const explicitBairroMatch = text.match(/(?:bairro|b\.)\s+([a-zA-ZáéíóúÁÉÍÓÚãõÃÕâêôÂÊÔçÇ\s]+?)(?:-|\n|,|\.|\s+em|\s+santa luzia|$)/i);
-  if (explicitBairroMatch && explicitBairroMatch[1]?.trim().length > 2) {
-    const rawB = explicitBairroMatch[1].trim();
-    if (!/santa luzia|mg|minas/i.test(rawB)) {
-      bairro = rawB;
-    }
-  } else if (!filters?.bairro) {
-    // Common Santa Luzia / 35º BPM Neighborhoods
-    const knownBairros = [
-      'Bom Destino', 'São Benedito', 'Baronesa', 'Palmital', 'Campão', 'Cristina', 'Asteca',
-      'Duquesa', 'Frimisa', 'Centro', 'Adeodato', 'Nova Esperança', 'Morada dos Nobres',
-      'Chácaras Santa Inês', 'Londrina', 'Pousada Del Rei', 'Kennedy', 'Belo Vale', 'Nossa Senhora do Carmo',
-      'Capim Branco', 'Industrial Americano', 'Vila Olga', 'Santa Rita', 'Idulipê', 'Liberdade'
-    ];
+  const knownBairros = [
+    'BOM DESTINO', 'PALMITAL', 'SAO BENEDITO', 'DUQUESA', 'CRISTINA', 'BARONESA',
+    'ASTECA', 'FRIMISA', 'CENTRO', 'ADEODATO', 'LONDRINA', 'MORADA DOS NOBRES',
+    'CAMPAO', 'CONJUNTO PALMITAL', 'SAO COSME', 'CARREIRA COMPRIDA', 'BELA VISTA',
+    'INDUSTRIAL AMERICANO', 'BONANZA', 'CHACARAS', 'SANTA RITA', 'NOVO CENTRO',
+    'BOA ESPERANCA', 'PONTE GRANDE', 'VILA NOVA', 'HELIOPOLIS', 'BRAS', 'PARAISOPOLIS',
+  ];
 
+  if (!filters?.bairro) {
     for (const b of knownBairros) {
-      if (new RegExp(`\\b${b}\\b`, 'i').test(text)) {
-        bairro = b;
+      if (fullText.includes(b)) {
+        bairro = b.split(' ').map((w) => w.charAt(0) + w.slice(1).toLowerCase()).join(' ');
+        if (['HELIOPOLIS', 'BRAS', 'PARAISOPOLIS'].includes(b)) {
+          municipio = 'São Paulo - SP';
+        }
         break;
       }
     }
   }
 
-  // Detect street if present
-  const streetMatch = text.match(/(?:rua|avenida|av\.|alameda|travessa|beco|estrada|rodovia)\s+([^,\n\.\;]+)/i);
+  const streetRegex = /(?:RUA|AVENIDA|AV\.?|ESTRADA|BECO|TRAVESSA|RODOVIA|PRACA)\s+[A-ZÀ-Ú0-9\s.'-]+?(?=,|\.|;|(?:\s+(?:ONDE|NO|NA|BAIRRO|EM|SENTIDO|COM|QUE|EVADIU))|$)/i;
+  const streetMatch = safeNarrative.match(streetRegex);
   if (streetMatch) {
     logradouro = streetMatch[0].trim();
   }
 
-  // Detect Escape Route (Rota de Fuga)
-  let rotaFugaExtracted = '';
-  const fugaMatch = text.match(/(?:evadiu|fugiu|empreendeu\s+fuga|tomou\s+rumo|correu|saiu\s+em\s+desabalada\s+carreira|deslocou)\s+(?:no\s+sentido|sentido|rumo\s+a[o]?|em\s+dire[çc][aã]o\s+a[o]?|para\s+a?)\s+([^\n\r;]+)/i);
-  if (fugaMatch && fugaMatch[1]?.trim().length > 2) {
-    rotaFugaExtracted = fugaMatch[1].replace(/[.,]+$/, '').trim();
-  }
-
-  // 3. Modus Operandi & Perforations Extraction
-  const perfMatch = text.match(/(\d+|\w+)\s*perfura[çc][õo]es/i);
-  const perfCount = perfMatch ? perfMatch[1] : '';
-
-  let moResumo = '';
-  if (perfCount) {
-    moResumo = `Ação violenta com disparos de arma de fogo. Perícia constatou ${perfCount} perfurações na vítima. `;
-  } else if (/disparo|tiro|alvejad/i.test(text)) {
-    moResumo = 'Ação criminosa violenta mediante disparos de arma de fogo. ';
-  } else if (/moto|motocicleta|garupa/i.test(text)) {
-    moResumo = 'Abordagem rápida utilizando motocicleta para aproximação e fuga. ';
-  } else if (/v[ií]tima\s+mulher|abordada|pedestre|transeunte|celular|bolsa/i.test(text)) {
-    moResumo = 'Abordagem e intimidação direta contra transeunte/mulher para subtração rápida de pertences. ';
-  } else {
-    moResumo = 'Modus operandi característico de emboscada, roubo a transeunte ou ação territorial. ';
-  }
-
-  if (/amea[çc]a/i.test(text)) {
-    moResumo += 'Histórico prévio de ameaças e disputa entre grupos criminosos relatado por testemunhas.';
-  }
-
-  // 4. Physical Characteristics, Tattoos, Scars & Vehicles Extraction
-  let peleExtracted = filters?.cor_pele || '';
-  if (!peleExtracted) {
-    if (/pret[oa]|negr[oa]/i.test(text)) peleExtracted = 'Negra / Preta';
-    else if (/moren[oa]/i.test(text)) peleExtracted = 'Morena';
-    else if (/pard[oa]/i.test(text)) peleExtracted = 'Parda';
-    else if (/branc[oa]|clar[oa]/i.test(text)) peleExtracted = 'Branca / Clara';
-    else peleExtracted = 'Não especificada';
-  }
-
-  // Height (Estatura) extraction
-  let alturaExtracted = filters?.altura_faixa || '';
-  let alturaNum: number | null = null;
-  const altMatch = text.match(/(?:altura\s+(?:aproximada\s+de\s+|de\s+)?|estatura\s+(?:de\s+)?|aproximadamente\s+)(\d[,\.]\d{1,2})\s*(?:m|metros)?|\b(1[,\.]\d{2})\s*(?:m|metros)?\b/i);
-  if (altMatch) {
-    const rawVal = (altMatch[1] || altMatch[2] || '').replace(',', '.');
-    const parsed = parseFloat(rawVal);
-    if (!isNaN(parsed) && parsed >= 1.4 && parsed <= 2.2) {
-      alturaNum = parsed;
-      alturaExtracted = `Aproximadamente ${parsed.toFixed(2)}m`;
+  if (bairro === 'Não especificado no relato' && logradouro) {
+    const normLog = normalizeText(logradouro);
+    if (normLog.includes('CASSIMIRO DE ABREU') || normLog.includes('SENHOR DO BONFIM') || normLog.includes('BONFIM')) {
+      bairro = 'São Benedito';
+    } else if (normLog.includes('PEQUIZEIRO') || normLog.includes('IMBAUBA') || normLog.includes('JEQUITIBA')) {
+      bairro = 'Bom Destino';
+    } else if (normLog.includes('FRIMISA') || normLog.includes('BRASILIA')) {
+      bairro = 'São Benedito / Frimisa';
     }
   }
 
-  // Complexion (Compleição) extraction
-  let compleicaoExtracted = filters?.compleicao || '';
-  if (!compleicaoExtracted) {
-    if (/magr[oa]|delgad[oa]|franzin[oa]|esgui[oa]/i.test(text)) compleicaoExtracted = 'Delgada / Magra';
-    else if (/fort[e]|atl[eé]tic[oa]|musculos[oa]/i.test(text)) compleicaoExtracted = 'Atlética / Forte';
-    else if (/m[eé]di[oa]|normal/i.test(text)) compleicaoExtracted = 'Média';
-    else if (/gord[oa]|robust[oa]|obes[oa]|corpulent[oa]/i.test(text)) compleicaoExtracted = 'Robusta / Obesa';
+  // 3. Extração estruturada de características declaradas
+  const targetSkin = canonicalSkinTone(filters?.cor_pele || '') || canonicalSkinTone(normNarrative);
+  const peleLabel =
+    targetSkin === 'NEGRA'
+      ? 'Negra / Preta'
+      : targetSkin === 'PARDA'
+      ? 'Parda / Morena'
+      : targetSkin === 'BRANCA'
+      ? 'Branca / Clara'
+      : 'Não declarada';
+
+  const targetComplexion = canonicalComplexion(filters?.compleicao || '') || canonicalComplexion(normNarrative);
+  const compleicaoLabel =
+    targetComplexion === 'DELGADA'
+      ? 'Magra / Delgada'
+      : targetComplexion === 'ATLETICA'
+      ? 'Atlética / Forte'
+      : targetComplexion === 'ROBUSTA'
+      ? 'Robusta / Obesa'
+      : targetComplexion === 'MEDIA'
+      ? 'Média'
+      : 'Não declarada';
+
+  const targetHeight = parseHeightMeters(safeNarrative, filters?.altura_faixa);
+  const alturaLabel = targetHeight.exact
+    ? `${targetHeight.exact.toFixed(2).replace('.', ',')}m`
+    : targetHeight.range === 'BAIXO'
+    ? 'Baixa (< 1,68m)'
+    : targetHeight.range === 'ALTO'
+    ? 'Alta (> 1,78m)'
+    : targetHeight.range === 'MEDIO'
+    ? 'Mediana (1,68m – 1,78m)'
+    : '';
+
+  // Vestimentas
+  const roupas: string[] = [];
+  const roupaPatterns = [
+    /(?:BLUSA(?:\s+DE\s+FRIO)?|MOLETOM|CAMISA|CAMISETA|JAQUETA|CASACO|BERMUDA|CALCA|SHORT|BONE|TOUCA|CAPUZ|TENIS|CHINELO)(?:\s+(?:PRETA|PRETO|CINZA|BRANCA|BRANCO|AZUL|VERMELHA|VERMELHO|VERDE|AMARELA|ESCURA|ESCURO|LISTRADA|ESTAMPADA|DE\s+TIME|FLAMENGO|ATLETICO|CRUZEIRO))*/gi,
+  ];
+  for (const regex of roupaPatterns) {
+    const matches = safeNarrative.match(regex);
+    if (matches) {
+      matches.forEach((m) => roupas.push(m.trim()));
+    }
+  }
+  const vestimentas = roupas.length > 0 ? Array.from(new Set(roupas)).join(', ') : 'Não declarada';
+
+  // Rota de fuga
+  let rotaFuga = '';
+  const fugaMatch = safeNarrative.match(/(?:EVADIU|FUGIU|SEGUIU|TOMOU RUMO|CORREU)\s+(?:SENTIDO|PARA|RUMO\s+A|EM\s+DIRECAO\s+A|PELA|PELO)?\s*([^.,;\n]+)/i);
+  if (fugaMatch) {
+    rotaFuga = fugaMatch[0].trim();
   }
 
-  // Clothing (Vestimentas) extraction
-  let vestimentasExtracted = 'Não declaradas';
-  if (/blusa\s+de\s+frio\s+cinza|moletom\s+cinza|jaqueta\s+cinza|agasalho\s+cinza/i.test(text)) {
-    vestimentasExtracted = 'Blusa de frio cinza / agasalho';
-  } else {
-    const vestMatch = text.match(/(?:vestindo|trajando|com|usava)\s+(?:um[a]?\s+)?(bon[eé]|bermuda|cal[çc]a|blusa|camisa|jaqueta|capuz|capacete[^\,\.\n]+)/i);
-    if (vestMatch) {
-      vestimentasExtracted = vestMatch[0].trim();
-    } else if (/capacete/i.test(text)) {
-      vestimentasExtracted = 'Capacete de motociclista';
+  // Tatuagens extraídas (texto + filtros)
+  const tatNarrativeFragments: string[] = [];
+  const tatRegex = /TATUAGE(?:M|NS)\s+(?:DE\s+|NO\s+|NA\s+|NOS\s+|NAS\s+|VISIVEL\s+DE\s+)?[^.,;\n]{2,60}/gi;
+  const tatMatches = safeNarrative.match(tatRegex);
+  if (tatMatches) {
+    tatMatches.forEach((m) => tatNarrativeFragments.push(m.trim()));
+  }
+  const combinedTattooText = [filters?.tatuagens || '', ...tatNarrativeFragments].filter(Boolean).join('; ');
+  const targetTattooMotifs = extractMatchingGroups(
+    `${filters?.tatuagens || ''} ${tatNarrativeFragments.join(' ')} ${normNarrative}`,
+    TATTOO_MOTIFS
+  );
+  // Only extract anatomical zones from tattoo-specific text OR when narrative explicitly mentions tattoo/desenho
+  const tattooZoneSource = filters?.tatuagens
+    ? `${filters.tatuagens} ${tatNarrativeFragments.join(' ')}`
+    : tatNarrativeFragments.join(' ');
+  const targetTattooZones = extractMatchingGroups(tattooZoneSource, BODY_ZONES);
+
+  // Cicatrizes extraídas (texto + filtros)
+  const cicNarrativeFragments: string[] = [];
+  const cicRegex = /(?:CICATRIZ(?:ES)?|MARCA\s+DE\s+TIRO|QUEIMADURA|CORTE\s+NO|CORTE\s+NA)[^.,;\n]{0,55}/gi;
+  const cicMatches = safeNarrative.match(cicRegex);
+  if (cicMatches) {
+    cicMatches.forEach((m) => cicNarrativeFragments.push(m.trim()));
+  }
+  const combinedScarText = [filters?.cicatrizes || '', ...cicNarrativeFragments].filter(Boolean).join('; ');
+  const targetScarTypes = extractMatchingGroups(combinedScarText, SCAR_TYPES);
+
+  // Sinais particulares
+  const combinedSignsText = `${filters?.sinais_particulares || ''} ${filters?.cicatrizes || ''} ${safeNarrative}`;
+  const targetSignGroups = extractMatchingGroups(combinedSignsText, PARTICULAR_SIGN_GROUPS);
+
+  // Armas e Veículos
+  const armasList: string[] = [];
+  if (filters?.armas) armasList.push(filters.armas);
+  const armaKeywords: Array<[string, string[]]> = [
+    ['Pistola .380 / 9mm', ['PISTOLA', '380', '9MM', '.40', 'GLOCK', 'PT']],
+    ['Revólver .38', ['REVOLVER', '.38', 'TRINTA E OITO']],
+    ['Fuzil / Arma Longa', ['FUZIL', '556', '762', 'ESPINGARDA', 'ESCOPETA', 'SUBMETRALHADORA']],
+    ['Arma Branca (Faca/Canivete)', ['FACA', 'CANIVETE', 'FACAO', 'ARMA BRANCA']],
+    ['Simulacro / Alusão de Arma', ['SIMULACRO', 'ALUSAO', 'ARMA DE FOGO', 'ARMADO', 'ARMADOS']],
+  ];
+  for (const [label, pats] of armaKeywords) {
+    if (hasAnyWord(normNarrative, pats) && !armasList.some((a) => normalizeText(a).includes(normalizeText(label.split(' ')[0])))) {
+      armasList.push(label);
     }
   }
 
-  // Tattoos extraction (including anatomical locations: pescoço, braço, mãos, etc.)
-  let tatuagensExtracted = filters?.tatuagens || '';
-  if (!tatuagensExtracted) {
-    if (/pesco[çc]o/i.test(text) && /tatuag|desenho|marcad/i.test(text)) {
-      tatuagensExtracted = 'Tatuagem na região do pescoço / cervical';
-    } else {
-      const tatMatch = text.match(/tatuag\w+\s+(?:de\s+|no\s+|na\s+|em\s+)?([^\,\.\n]+)/i);
-      if (tatMatch) {
-        tatuagensExtracted = tatMatch[0].trim();
-      }
+  const veiculosList: string[] = [];
+  if (filters?.veiculo) veiculosList.push(filters.veiculo);
+  const plateMatch = safeNarrative.match(/\b([A-Z]{3}[-]?\d[A-Z0-9]\d{2})\b/i);
+  if (plateMatch) veiculosList.push(`Placa ${plateMatch[1].toUpperCase()}`);
+  const veicKeywords: Array<[string, string[]]> = [
+    ['Motocicleta', ['MOTO', 'MOTOCICLETA', 'TITAN', 'FAN', 'CG', 'XRE', 'BROS', 'HORNET', 'CB300', 'TWISTER', 'POP', 'BIZ', 'FAZER']],
+    ['Automóvel', ['CARRO', 'PALIO', 'GOL', 'ONIX', 'HB20', 'UNO', 'CORSA', 'CIVIC', 'COROLLA', 'VOYAGE', 'FIESTA', 'SIENA', 'STRADA', 'SAVEIRO', 'FOX', 'SANDERO', 'SUV']],
+    ['Van / Utilitário', ['VAN', 'SPRINTER', 'FIORINO', 'KOMBI', 'DUCATO']],
+    ['Bicicleta', ['BICICLETA', 'BIKE']],
+  ];
+  for (const [label, pats] of veicKeywords) {
+    if (hasAnyWord(normNarrative, pats) && !veiculosList.some((v) => normalizeText(v).includes(normalizeText(label)))) {
+      veiculosList.push(label);
     }
   }
 
-  // Scars & Particular Signs extraction
-  let cicatrizesExtracted = filters?.cicatrizes || '';
-  const cicMatch = text.match(/cicatriz\w*\s+(?:no\s+|na\s+|em\s+|de\s+)?([^\,\.\n]+)/i);
-  if (cicMatch && !cicatrizesExtracted) {
-    cicatrizesExtracted = cicMatch[0].trim();
-  }
+  const armasVeiculosSummary =
+    [...armasList, ...veiculosList].filter(Boolean).join(' • ') || 'Não especificado no relato';
 
-  let sinaisParticulares = filters?.sinais_particulares || '';
-  if (/manco|mancando/i.test(text)) sinaisParticulares += ' Infrator manco/claudicante.';
-  if (/dente de ouro/i.test(text)) sinaisParticulares += ' Dente de ouro visível.';
-  if (/queimadura/i.test(text)) sinaisParticulares += ' Marca de queimadura corporal.';
-  if (/orelha/i.test(text)) sinaisParticulares += ' Sinal/deformidade na orelha.';
-  if (!sinaisParticulares && !cicatrizesExtracted) {
-    sinaisParticulares = 'Sem sinais particulares descritos no boletim';
-  }
+  // 4. Carregar base de suspeitos
+  const suspects: SuspectWithDetails[] =
+    customSuspects && customSuspects.length > 0
+      ? customSuspects
+      : (db.infratores
+          .map((i) => db.getInfratorFull(i.id))
+          .filter(Boolean) as SuspectWithDetails[]);
 
-  // Vehicles and Weapons extraction
-  let armasVeiculos = filters?.veiculo ? `Veículo: ${filters.veiculo}` : '';
-  if (filters?.armas) {
-    armasVeiculos += armasVeiculos ? ` | Arma: ${filters.armas}` : `Arma: ${filters.armas}`;
-  }
+  const targetFaccao = normalizeText(filters?.faccao || '');
+  const targetBairroNorm = normalizeText(filters?.bairro || (bairro !== 'Não especificado no relato' ? bairro : ''));
+  const targetLogradouroTokens = extractSignificantTokens(logradouro);
+  const targetFugaTokens = extractSignificantTokens(rotaFuga);
+  const targetVehicleTokens = extractSignificantTokens(`${filters?.veiculo || ''} ${veiculosList.join(' ')}`);
+  const targetWeaponTokens = extractSignificantTokens(`${filters?.armas || ''} ${armasList.join(' ')}`);
+  const targetTattooFreeTokens = extractSignificantTokens(combinedTattooText);
+  const targetScarFreeTokens = extractSignificantTokens(combinedScarText);
+  const targetSignsFreeTokens = extractSignificantTokens(filters?.sinais_particulares || '');
 
-  if (!armasVeiculos) {
-    if (/pistola|9mm|\.40|\.380/i.test(text)) {
-      armasVeiculos = 'Pistola semi-automática / estojos no local';
-    } else if (/rev[oó]lver|\.38/i.test(text)) {
-      armasVeiculos = 'Revólver cal. 38';
-    } else if (/fuzil|calibre restrito/i.test(text)) {
-      armasVeiculos = 'Arma de alto calibre';
-    } else if (/faca|arma\s+branca|l[aâ]mina/i.test(text)) {
-      armasVeiculos = 'Arma branca (faca/lâmina)';
-    } else if (/disparo|perfura[çc]/i.test(text)) {
-      armasVeiculos = 'Arma de fogo (calibre em apuração)';
-    } else if (/alus[aã]o|m[aã]o\s+sob|simula/i.test(text)) {
-      armasVeiculos = 'Alusão/Simulacro de porte de arma sob as vestes';
-    } else {
-      armasVeiculos = 'Não informada';
+  const hasAnyPhysicalCriteria = Boolean(
+    targetSkin || targetComplexion || targetHeight.exact || targetHeight.range
+  );
+  const hasAnyMarkCriteria = Boolean(
+    targetTattooMotifs.length > 0 ||
+      targetTattooZones.length > 0 ||
+      targetTattooFreeTokens.length > 0 ||
+      targetScarTypes.length > 0 ||
+      targetScarFreeTokens.length > 0 ||
+      targetSignGroups.length > 0 ||
+      targetSignsFreeTokens.length > 0
+  );
+
+  // 5. Scoring forense multi-eixo para cada suspeito
+  const scoredSuspects = suspects.map((s) => {
+    const convergentes: string[] = [];
+    const divergentes: string[] = [];
+
+    const fis = s.fisicas;
+    const galleryText = (s.galeria_fotos || [])
+      .map((g) => `${g.tipo || ''} ${g.descricao || ''}`)
+      .join(' ');
+    const suspectTattooCorpus = normalizeText(`${fis?.tatuagens_detalhes || ''} ${galleryText}`);
+    const suspectScarCorpus = normalizeText(`${fis?.cicatrizes || ''} ${galleryText}`);
+    const suspectSignsCorpus = normalizeText(
+      `${fis?.sinais_particulares || ''} ${fis?.cicatrizes || ''} ${fis?.tatuagens_detalhes || ''} ${galleryText}`
+    );
+
+    const suspectFullText = normalizeText(
+      [
+        s.nome_completo,
+        s.vulgo,
+        s.gangue_faccao,
+        fis?.tatuagens_detalhes,
+        fis?.cicatrizes,
+        fis?.sinais_particulares,
+        galleryText,
+        ...s.enderecos.map((e) => `${e.logradouro} ${e.bairro} ${e.cidade}`),
+        ...s.ocorrencias.map((o) => `${o.tipificacao_penal} ${o.modus_operandi} ${o.armas_utilizadas} ${o.veiculo_utilizado} ${o.descricao_fato}`),
+      ].join(' ')
+    );
+
+    // Axis A: Direct Identity / Alias Match (up to 45 bonus)
+    let identityBonus = 0;
+    const aliases = splitAliases(s.vulgo);
+    const matchedAlias = aliases.find((alias) => alias.length >= 3 && hasAnyWord(fullText, [alias]));
+    if (matchedAlias) {
+      identityBonus += 42;
+      convergentes.push(`Vulgo/alcunha "${matchedAlias}" citado diretamente no fato`);
     }
 
-    const veicMatch = text.match(/(moto(?:cicleta)?\s+[^\.\,\n]+|ve[ií]culo\s+[^\.\,\n]+|carro\s+[^\.\,\n]+|van\s+[^\.\,\n]+|sprinter\s+[^\.\,\n]+|palio\s+[^\.\,\n]+|titan\s+[^\.\,\n]+|fan\s+[^\.\,\n]+)/i);
-    if (veicMatch) {
-      armasVeiculos += ` | Veículo: ${veicMatch[1].trim()}`;
-    }
-  }
-
-  // Accomplices and rivalries detection
-  let desafetosComparsas = '';
-  if (/comparsa|coautor|co-autor|em\s+dupla|dois\s+indiv|trio|bloqueio/i.test(text)) {
-    desafetosComparsas = 'Atuação em concurso de pessoas (comparsas na contenção/bloqueio ou apoio na fuga).';
-  }
-
-  // 5. Cross-match with Candidates from Database
-  let allSuspects = candidatesList || [];
-  if (allSuspects.length === 0 && db && db.infratores) {
-    allSuspects = db.infratores.map(i => db.getInfratorFull(i.id) || i);
-  }
-
-  const matchedSuspects: Array<{
-    infrator_id: string;
-    nome_completo: string;
-    vulgo: string;
-    score_compatibilidade: number;
-    fatores_convergentes: string[];
-    fatores_divergentes: string[];
-    justificativa_analitica: string;
-    recomendacao_operacional: string;
-    suspect_details?: any;
-  }> = [];
-
-  const filterTatNorm = normalizeStr(filters?.tatuagens);
-  const filterCicNorm = normalizeStr(filters?.cicatrizes);
-  const filterSinNorm = normalizeStr(filters?.sinais_particulares);
-  const filterPeleNorm = normalizeStr(filters?.cor_pele);
-  const filterCompNorm = normalizeStr(filters?.compleicao);
-  const filterVeicNorm = normalizeStr(filters?.veiculo);
-  const filterBairroNorm = normalizeStr(filters?.bairro || bairro);
-  const filterFaccaoNorm = normalizeStr(filters?.faccao);
-
-  for (const s of allSuspects) {
-    let score = 0;
-    const fatoresConvergentes: string[] = [];
-    const fatoresDivergentes: string[] = [];
-
-    const nomeNorm = normalizeStr(s.nome_completo);
-    const vulgoNorm = normalizeStr(s.vulgo);
-    const faccaoNorm = normalizeStr(s.gangue_faccao);
-    const fisicas = s.fisicas || db.caracteristicas_fisicas?.find(cf => cf.infrator_id === s.id);
-    const enderecos = s.enderecos || db.enderecos_atuacao?.filter(ea => ea.infrator_id === s.id) || [];
-    const ocorrencias = s.ocorrencias || [];
-
-    const tatSuspect = normalizeStr(fisicas?.tatuagens_detalhes);
-    const cicSuspect = normalizeStr(fisicas?.cicatrizes);
-    const sinSuspect = normalizeStr(fisicas?.sinais_particulares);
-    const peleSuspect = normalizeStr(fisicas?.cor_pele);
-    const compSuspect = normalizeStr(fisicas?.compleicao);
-
-    // --- A. DIRECT NAME & VULGO MATCH ---
-    let isDirectHit = false;
-    if (nomeNorm && textNorm.includes(nomeNorm)) {
-      isDirectHit = true;
-      score += 85;
-      fatoresConvergentes.push(`Nome completo ("${s.nome_completo}") citado explicitamente no relato do fato.`);
-    } else {
-      const parts = nomeNorm.split(/\s+/).filter(p => p.length > 2 && !['DOS', 'DAS', 'SILVA', 'SOUZA', 'SANTOS', 'OLIVEIRA'].includes(p));
-      const matched = parts.filter(p => textNorm.includes(p));
-      if (matched.length >= 2) {
-        isDirectHit = true;
-        score += 70;
-        fatoresConvergentes.push(`Identificação nominal ("${matched.join(' ')}") presente no depoimento.`);
-      } else if (matched.length === 1 && matched[0].length >= 5) {
-        score += 35;
-        fatoresConvergentes.push(`Menção a sobrenome distintivo ("${matched[0]}").`);
-      }
+    const nameParts = normalizeText(s.nome_completo)
+      .split(/\s+/)
+      .filter((p) => p.length >= 4 && !['SILVA', 'SANTOS', 'OLIVEIRA', 'SOUZA', 'PEREIRA', 'COSTA', 'RODRIGUES', 'ALMEIDA', 'FERREIRA', 'ALVES', 'LIMA', 'GOMES', 'RIBEIRO', 'MARTINS'].includes(p));
+    const matchedNameParts = nameParts.filter((p) => hasAnyWord(fullText, [p]));
+    if (matchedNameParts.length >= 2) {
+      identityBonus += 45;
+      convergentes.push(`Nome compatível diretamente citado (${matchedNameParts.join(' ')})`);
+    } else if (matchedNameParts.length === 1 && !matchedAlias) {
+      identityBonus += 18;
+      convergentes.push(`Prenome/sobrenome citado no relato (${matchedNameParts[0]})`);
     }
 
-    if (vulgoNorm && vulgoNorm !== 'S/V' && vulgoNorm.length >= 3) {
-      if (textNorm.includes(vulgoNorm) || textNorm.includes(`"${vulgoNorm}"`)) {
-        isDirectHit = true;
-        score += 75;
-        fatoresConvergentes.push(`Alcunha/Vulgo "${s.vulgo}" citado diretamente como autor/envolvido.`);
-      }
-    }
+    // Axis B: Físico & Biotipo (0–100 subscore)
+    let fisicoPoints = 0;
+    let fisicoChecks = 0;
+    let fisicoPenalties = 0;
 
-    // --- B. TATTOOS MATCH (CARPA, PALHAÇO, CORINGA, TEIA, BRAÇO, PESCOÇO, ETC.) ---
-    const tatTarget = filterTatNorm || (tatuagensExtracted ? normalizeStr(tatuagensExtracted) : '');
-    if ((textNorm.includes('PESCOCO') || tatTarget.includes('PESCOCO')) && 
-        (tatSuspect.includes('PESCOCO') || tatSuspect.includes('GARGANTA') || tatSuspect.includes('CERVICAL'))) {
-      score += 45;
-      fatoresConvergentes.push(`Convergência tática de sinal anatômico: Tatuagem no pescoço/região cervical confirmada no prontuário ("${fisicas.tatuagens_detalhes}").`);
-    } else if (tatTarget && tatSuspect) {
-      const tatKeywords = ['PALHACO', 'CARPA', 'TEIA', 'CORINGA', 'ESCORPIAO', 'CAVEIRA', 'CRUZ', 'INDIA', 'ESTRELA', 'LAGRIMA', 'SAO JORGE', 'TIGRE', 'DRAGAO', 'BRACO', 'PESCOCO', 'MAO', 'PERNA', 'COSTAS', 'PEITO'];
-      const matchedKeywords = tatKeywords.filter(k => tatTarget.includes(k) && tatSuspect.includes(k));
-      if (matchedKeywords.length > 0) {
-        score += 45;
-        fatoresConvergentes.push(`Tatuagem coincidente no cadastro policial: ${matchedKeywords.join(', ')} (${fisicas.tatuagens_detalhes}).`);
-      } else if (tatSuspect.includes(tatTarget) || tatTarget.includes(tatSuspect)) {
-        score += 40;
-        fatoresConvergentes.push(`Padrão de tatuagem compatível: "${fisicas.tatuagens_detalhes}".`);
-      }
-    } else if (tatSuspect && tatSuspect.length > 3) {
-      // Check if text mentions words in suspect's tattoos
-      const wordsInTat = tatSuspect.split(/[\s,.;]+/).filter(w => w.length > 3 && !['UMA', 'COM', 'LADO', 'PARTE'].includes(w));
-      const matchedWords = wordsInTat.filter(w => textNorm.includes(w));
-      if (matchedWords.length > 0) {
-        score += 35;
-        fatoresConvergentes.push(`Tatuagem descrita na ocorrência compatível com cadastro: "${fisicas.tatuagens_detalhes}".`);
-      }
-    }
-
-    // --- C. SCARS & PARTICULAR SIGNS MATCH ---
-    const cicTarget = filterCicNorm || (cicatrizesExtracted ? normalizeStr(cicatrizesExtracted) : '');
-    if (cicTarget && cicSuspect) {
-      if (cicSuspect.includes(cicTarget) || cicTarget.includes(cicSuspect) || hasAnyWord(cicTarget, ['ROSTO', 'TIRO', 'FACADA', 'PERNA', 'BRACO', 'QUEIMADURA'])) {
-        score += 35;
-        fatoresConvergentes.push(`Cicatriz compatível no prontuário: "${fisicas.cicatrizes}".`);
-      }
-    } else if (cicSuspect && cicSuspect.length > 3) {
-      const wordsInCic = cicSuspect.split(/[\s,.;]+/).filter(w => w.length > 3);
-      if (wordsInCic.some(w => textNorm.includes(w))) {
-        score += 30;
-        fatoresConvergentes.push(`Sinal/Cicatriz descrita confere com prontuário: "${fisicas.cicatrizes}".`);
+    if (targetSkin) {
+      fisicoChecks++;
+      const sSkin = canonicalSkinTone(fis?.cor_pele || '');
+      if (sSkin === targetSkin) {
+        fisicoPoints += 35;
+        convergentes.push(`Cor de pele compatível (${fis?.cor_pele || peleLabel})`);
+      } else if (
+        (targetSkin === 'NEGRA' && sSkin === 'PARDA') ||
+        (targetSkin === 'PARDA' && sSkin === 'NEGRA')
+      ) {
+        // Adjacent tone in eyewitness reports — slight partial credit, small note
+        fisicoPoints += 12;
+        divergentes.push(`Tonalidade próxima: relato indica ${peleLabel}, cadastro consta ${fis?.cor_pele}`);
+      } else if (sSkin) {
+        fisicoPenalties += 18;
+        divergentes.push(`Cor de pele divergente: relato indica ${peleLabel}, cadastro consta ${fis?.cor_pele}`);
       }
     }
 
-    const sinTarget = filterSinNorm || (sinaisParticulares ? normalizeStr(sinaisParticulares) : '');
-    if (sinTarget && sinSuspect) {
-      if (sinSuspect.includes(sinTarget) || sinTarget.includes(sinSuspect)) {
-        score += 30;
-        fatoresConvergentes.push(`Sinal particular registrado: "${fisicas.sinais_particulares}".`);
+    if (targetComplexion) {
+      fisicoChecks++;
+      const sComp = canonicalComplexion(fis?.compleicao || '');
+      if (sComp === targetComplexion) {
+        fisicoPoints += 30;
+        convergentes.push(`Compleição física compatível (${fis?.compleicao})`);
+      } else if (sComp) {
+        const incompatiblePair =
+          (targetComplexion === 'DELGADA' && sComp === 'ROBUSTA') ||
+          (targetComplexion === 'ROBUSTA' && sComp === 'DELGADA');
+        fisicoPenalties += incompatiblePair ? 20 : 10;
+        divergentes.push(`Compleição divergente: relato indica ${compleicaoLabel}, ficha registra ${fis?.compleicao}`);
       }
     }
 
-    // --- D. PHYSICAL TRAITS (HEIGHT, COMPLEXION, SKIN TONE) ---
-    // Height / Estatura
-    if (alturaNum !== null && fisicas?.altura_estimada) {
-      const diffAlt = Math.abs(fisicas.altura_estimada - alturaNum);
-      if (diffAlt <= 0.05) {
-        score += 25;
-        fatoresConvergentes.push(`Estatura/Altura coincidente: ${fisicas.altura_estimada}m (relatada: ~${alturaNum.toFixed(2)}m).`);
-      } else if (diffAlt <= 0.10) {
-        score += 15;
-        fatoresConvergentes.push(`Estatura aproximada compatível: ${fisicas.altura_estimada}m.`);
+    if (targetHeight.exact || targetHeight.range) {
+      fisicoChecks++;
+      const sAlt = fis?.altura_estimada ? Number(fis.altura_estimada) : 0;
+      if (sAlt > 1.2) {
+        if (targetHeight.exact) {
+          const diffCm = Math.round(Math.abs(sAlt - targetHeight.exact) * 100);
+          if (diffCm <= 4) {
+            fisicoPoints += 35;
+            convergentes.push(`Estatura praticamente exata (${sAlt.toFixed(2)}m vs ${targetHeight.exact.toFixed(2)}m, Δ ${diffCm}cm)`);
+          } else if (diffCm <= 8) {
+            fisicoPoints += 22;
+            convergentes.push(`Estatura dentro da margem testemunhal (${sAlt.toFixed(2)}m vs ${targetHeight.exact.toFixed(2)}m)`);
+          } else if (diffCm >= 13) {
+            fisicoPenalties += 20;
+            divergentes.push(`Estatura divergente em ${diffCm}cm (${sAlt.toFixed(2)}m no cadastro vs ${targetHeight.exact.toFixed(2)}m)`);
+          } else {
+            divergentes.push(`Pequena diferença de estatura (${sAlt.toFixed(2)}m vs ${targetHeight.exact.toFixed(2)}m)`);
+          }
+        } else if (targetHeight.range) {
+          const inRange =
+            (targetHeight.range === 'BAIXO' && sAlt < 1.69) ||
+            (targetHeight.range === 'MEDIO' && sAlt >= 1.67 && sAlt <= 1.79) ||
+            (targetHeight.range === 'ALTO' && sAlt > 1.77);
+          if (inRange) {
+            fisicoPoints += 30;
+            convergentes.push(`Faixa de estatura compatível (${sAlt.toFixed(2)}m — ${alturaLabel})`);
+          } else {
+            fisicoPenalties += 15;
+            divergentes.push(`Estatura fora da faixa informada (${sAlt.toFixed(2)}m vs ${alturaLabel})`);
+          }
+        }
+      }
+    }
+
+    const fisicoSubscore = fisicoChecks > 0
+      ? clamp((fisicoPoints / (fisicoChecks * 33)) * 100 - fisicoPenalties)
+      : 0;
+
+    // Axis C: Tatuagens, Cicatrizes & Sinais Particulares (0–100 subscore)
+    let markPoints = 0;
+    let markMaxPossible = 0;
+    let markPenalties = 0;
+
+    if (targetTattooMotifs.length > 0 || targetTattooZones.length > 0 || targetTattooFreeTokens.length > 0) {
+      const suspectHasTattoo = Boolean(
+        fis?.tatuagens_detalhes &&
+          !['NENHUMA', 'NAO POSSUI', 'NAO INFORMADA', 'SEM TATUAGEM', 'N/A', '-'].includes(normalizeText(fis.tatuagens_detalhes))
+      ) || (s.galeria_fotos || []).some((g) => normalizeText(g.tipo || '').includes('TATUAGEM'));
+
+      const suspectMotifs = extractMatchingGroups(suspectTattooCorpus, TATTOO_MOTIFS);
+      const suspectZones = extractMatchingGroups(suspectTattooCorpus, BODY_ZONES);
+
+      const matchedMotifs = targetTattooMotifs.filter((m) => suspectMotifs.includes(m));
+      const matchedZones = targetTattooZones.filter((z) => suspectZones.includes(z));
+      const matchedFreeTokens = targetTattooFreeTokens.filter(
+        (tok) => tok.length >= 4 && suspectTattooCorpus.includes(tok)
+      );
+
+      if (targetTattooMotifs.length > 0) markMaxPossible += 45;
+      if (targetTattooZones.length > 0) markMaxPossible += 35;
+      if (targetTattooMotifs.length === 0 && targetTattooZones.length === 0 && targetTattooFreeTokens.length > 0) {
+        markMaxPossible += 45;
+      }
+
+      if (matchedMotifs.length > 0 && matchedZones.length > 0) {
+        markPoints += 80;
+        convergentes.push(
+          `Tatuagem de alta precisão: desenho (${matchedMotifs.join(', ')}) + zona anatômica (${matchedZones.join(', ')})`
+        );
+      } else if (matchedMotifs.length > 0) {
+        markPoints += 48;
+        convergentes.push(`Desenho de tatuagem compatível: ${matchedMotifs.join(', ')}`);
+      } else if (matchedZones.length > 0) {
+        markPoints += 36;
+        convergentes.push(`Tatuagem na mesma região anatômica: ${matchedZones.join(', ')}`);
+      } else if (matchedFreeTokens.length > 0) {
+        markPoints += Math.min(45, 22 + matchedFreeTokens.length * 12);
+        convergentes.push(`Termo de tatuagem compatível na ficha/galeria: ${matchedFreeTokens.slice(0, 3).join(', ')}`);
+      } else if (!suspectHasTattoo) {
+        markPenalties += 20;
+        divergentes.push(`Relato descreve tatuagem (${combinedTattooText || 'visível'}), mas ficha não registra tatuagens`);
       } else {
-        fatoresDivergentes.push(`Estatura divergente do relato (${fisicas.altura_estimada}m vs ~${alturaNum.toFixed(2)}m).`);
+        markPenalties += 10;
+        divergentes.push(`Tatuagens cadastradas (${fis?.tatuagens_detalhes?.slice(0, 60)}) diferem da descrição informada`);
       }
     }
 
-    // Complexion / Compleição
-    if (filterCompNorm && compSuspect) {
-      if (compSuspect.includes(filterCompNorm) || filterCompNorm.includes(compSuspect)) {
-        score += 20;
-        fatoresConvergentes.push(`Compleição física compatível: ${fisicas.compleicao}.`);
-      }
-    } else if (compleicaoExtracted && compSuspect) {
-      const compExtNorm = normalizeStr(compleicaoExtracted);
-      if (compSuspect.includes(compExtNorm) || compExtNorm.includes(compSuspect) || 
-          (/MAGR|DELGAD/i.test(compExtNorm) && /MAGR|DELGAD/i.test(compSuspect))) {
-        score += 20;
-        fatoresConvergentes.push(`Compleição física coincidente com o relato: ${fisicas.compleicao}.`);
-      }
-    }
+    if (targetScarTypes.length > 0 || targetScarFreeTokens.length > 0) {
+      markMaxPossible += 35;
+      const suspectScarTypes = extractMatchingGroups(suspectScarCorpus, SCAR_TYPES);
+      const matchedScarTypes = targetScarTypes.filter((st) => suspectScarTypes.includes(st));
+      const matchedScarTokens = targetScarFreeTokens.filter(
+        (tok) => tok.length >= 4 && suspectScarCorpus.includes(tok)
+      );
 
-    // Skin Tone / Cor de Pele
-    if (filterPeleNorm && peleSuspect) {
-      if (peleSuspect.includes(filterPeleNorm) || filterPeleNorm.includes(peleSuspect)) {
-        score += 20;
-        fatoresConvergentes.push(`Cor de pele compatível: ${fisicas.cor_pele}.`);
+      if (matchedScarTypes.length > 0) {
+        markPoints += 38;
+        convergentes.push(`Cicatriz compatível: ${matchedScarTypes.join(', ')}`);
+      } else if (matchedScarTokens.length > 0) {
+        markPoints += 28;
+        convergentes.push(`Marca/cicatriz compatível na ficha: ${matchedScarTokens.slice(0, 3).join(', ')}`);
       } else {
-        fatoresDivergentes.push(`Cor de pele divergente do filtro (Cadastrado: ${fisicas.cor_pele}).`);
-      }
-    } else if (peleExtracted && peleExtracted !== 'Não especificada' && peleSuspect) {
-      const peleExtNorm = normalizeStr(peleExtracted);
-      if (peleSuspect.includes(peleExtNorm) || peleExtNorm.includes(peleSuspect) || 
-          (/PRETA|NEGRA/i.test(peleExtNorm) && /PRETA|NEGRA|PARDA/i.test(peleSuspect))) {
-        score += 20;
-        fatoresConvergentes.push(`Tom de pele/etnia compatível com o relato: ${fisicas.cor_pele}.`);
+        markPenalties += 10;
+        divergentes.push(`Cicatriz descrita (${combinedScarText.slice(0, 50)}) não consta na ficha`);
       }
     }
 
-    // --- E. STREET & TERRITORIAL / NEIGHBORHOOD MATCH ---
-    const targetBairro = filterBairroNorm || normalizeStr(bairro);
-    const operatesInBairro = enderecos.some((e: any) => {
-      const endBairro = normalizeStr(e.bairro);
-      return endBairro && (endBairro.includes(targetBairro) || targetBairro.includes(endBairro));
-    });
+    if (targetSignGroups.length > 0 || targetSignsFreeTokens.length > 0) {
+      markMaxPossible += 35;
+      const suspectSignGroups = extractMatchingGroups(suspectSignsCorpus, PARTICULAR_SIGN_GROUPS);
+      const matchedSigns = targetSignGroups.filter((sg) => suspectSignGroups.includes(sg));
+      const matchedSignTokens = targetSignsFreeTokens.filter(
+        (tok) => tok.length >= 4 && suspectSignsCorpus.includes(tok)
+      );
 
-    if (operatesInBairro && targetBairro && targetBairro !== 'REGIAO DO 35O BPM') {
-      score += 35;
-      fatoresConvergentes.push(`Território: Atuação, residência ou ponto de venda confirmado no Bairro "${bairro}".`);
-    } else if (enderecos.length > 0) {
-      score += 10;
-      fatoresConvergentes.push(`Atuação territorial mapeada na circunscrição do 35º BPM.`);
+      if (matchedSigns.length > 0) {
+        markPoints += 40;
+        convergentes.push(`Sinal particular compatível: ${matchedSigns.join(', ')}`);
+      } else if (matchedSignTokens.length > 0) {
+        markPoints += 28;
+        convergentes.push(`Sinal particular localizado na ficha: ${matchedSignTokens.slice(0, 3).join(', ')}`);
+      } else if (filters?.sinais_particulares) {
+        markPenalties += 10;
+        divergentes.push(`Sinal particular "${filters.sinais_particulares}" não consta no prontuário`);
+      }
     }
 
-    // Street match (logradouro do fato novo)
-    const streetNorm = normalizeStr(logradouro);
-    if (streetNorm && streetNorm.length > 3 && streetNorm !== 'VIA PUBLICA / LOCAL DO FATO') {
-      const streetTokens = streetNorm.replace(/RUA|AVENIDA|AV\.|TRAVESSA|BECO|ALAMEDA/g, '').trim().split(/\s+/).filter(t => t.length > 3);
-      const matchAddr = enderecos.find((e: any) => {
-        const endLogNorm = normalizeStr(e.logradouro);
-        return streetTokens.some(t => endLogNorm.includes(t)) || (streetNorm.includes('CASSIMIRO') && endLogNorm.includes('CASSIMIRO'));
+    const marksSubscore = markMaxPossible > 0
+      ? clamp((markPoints / markMaxPossible) * 100 - markPenalties)
+      : 0;
+
+    // Axis D: Território, Logradouro, Rota de Fuga & Raio Geográfico (0–100 subscore)
+    let territorioPoints = 0;
+    const suspectBairros = s.enderecos.map((e) => normalizeText(e.bairro));
+    const suspectStreets = s.enderecos.map((e) => normalizeText(e.logradouro));
+
+    if (targetBairroNorm) {
+      const bairroMatch = s.enderecos.find(
+        (e) =>
+          normalizeText(e.bairro).includes(targetBairroNorm) ||
+          targetBairroNorm.includes(normalizeText(e.bairro))
+      );
+      if (bairroMatch) {
+        territorioPoints += 45;
+        convergentes.push(`Área de atuação no mesmo bairro (${bairroMatch.bairro} — ${bairroMatch.tipo_endereco})`);
+      }
+    }
+
+    if (targetLogradouroTokens.length > 0) {
+      const streetHit = s.enderecos.find((e) => {
+        const eNorm = normalizeText(e.logradouro);
+        return targetLogradouroTokens.some((tok) => tok.length >= 4 && eNorm.includes(tok));
       });
-      if (matchAddr) {
-        score += 45;
-        fatoresConvergentes.push(`Endereço de atuação/residência direto na via do fato: "${matchAddr.logradouro}" (${matchAddr.bairro || bairro}).`);
+      if (streetHit) {
+        territorioPoints += 35;
+        convergentes.push(`Logradouro/via recorrente: ${streetHit.logradouro}`);
       }
     }
 
-    // Escape Route Match (Rota de fuga)
-    if (rotaFugaExtracted) {
-      const fugaNorm = normalizeStr(rotaFugaExtracted);
-      const fugaTokens = fugaNorm.replace(/AVENIDA|AV\.|RUA|SENTIDO|RUMO|DIRECAO/g, '').trim().split(/\s+/).filter(t => t.length > 3);
-      const matchFuga = enderecos.some((e: any) => {
-        const endLogNorm = normalizeStr(e.logradouro);
-        return fugaTokens.some(t => endLogNorm.includes(t)) || (fugaNorm.includes('BONFIM') && endLogNorm.includes('BONFIM'));
-      }) || ocorrencias.some((o: any) => {
-        const ocNorm = normalizeStr(`${o.descricao_fato || ''} ${o.modus_operandi || ''}`);
-        return fugaTokens.some(t => ocNorm.includes(t)) || (fugaNorm.includes('BONFIM') && ocNorm.includes('BONFIM'));
+    if (targetFugaTokens.length > 0) {
+      const fugaHit = s.enderecos.find((e) => {
+        const addrNorm = normalizeText(`${e.logradouro} ${e.bairro}`);
+        return targetFugaTokens.some((tok) => tok.length >= 4 && addrNorm.includes(tok));
       });
-      if (matchFuga) {
-        score += 35;
-        fatoresConvergentes.push(`Rota de fuga informada ("${rotaFugaExtracted}") coincide com reduto ou histórico criminal do infrator.`);
+      if (fugaHit) {
+        territorioPoints += 30;
+        convergentes.push(`Rota de fuga converge para endereço do alvo (${fugaHit.logradouro || fugaHit.bairro})`);
       }
     }
 
-    // --- F. GANG / FACTION ALIGNMENT ---
-    if (filterFaccaoNorm && faccaoNorm) {
-      if (faccaoNorm.includes(filterFaccaoNorm) || filterFaccaoNorm.includes(faccaoNorm)) {
-        score += 40;
-        fatoresConvergentes.push(`Vínculo de facção/gangue correspondente: "${s.gangue_faccao}".`);
-      }
-    } else if (faccaoNorm && faccaoNorm !== 'NENHUMA' && faccaoNorm !== 'SEM FACÇÃO') {
-      const faccaoWords = faccaoNorm.replace(/GANGUE\s+DO\s+|GANGUE\s+DA\s+|GANGUE\s+|FACÇÃO\s+/g, '').trim();
-      if (faccaoWords && textNorm.includes(faccaoWords)) {
-        score += 35;
-        fatoresConvergentes.push(`Infrator integra a facção apontada no evento: "${s.gangue_faccao}".`);
+    // Also match any suspect bairro mentioned directly in narrative even if primary bairro differed
+    if (territorioPoints === 0) {
+      const narrativeBairroHit = s.enderecos.find(
+        (e) => normalizeText(e.bairro).length >= 4 && fullText.includes(normalizeText(e.bairro))
+      );
+      if (narrativeBairroHit) {
+        territorioPoints += 35;
+        convergentes.push(`Bairro "${narrativeBairroHit.bairro}" citado no relato consta nos endereços do alvo`);
       }
     }
 
-    // Specific 35º BPM Rivalries (Muleta vs Campão vs Palmital)
-    if (/MULETA/i.test(text) && /MULETA/i.test(faccaoNorm)) {
-      score += 35;
-      fatoresConvergentes.push('Vínculo tático confirmado com a Gangue do Muleta.');
-    }
-    if (/CAMP[AÃ]O/i.test(text) && /CAMP[AÃ]O/i.test(faccaoNorm)) {
-      score += 35;
-      fatoresConvergentes.push('Vínculo tático confirmado com a Gangue do Campão.');
-    }
-    if (/PALMITAL/i.test(text) && /PALMITAL/i.test(faccaoNorm)) {
-      score += 30;
-      fatoresConvergentes.push('Vínculo tático com a célula do Palmital.');
-    }
-
-    // Accomplices & Network
-    const comparsas = db.vinculos_comparsas?.filter((v: any) => v.infrator_origem_id === s.id || v.infrator_destino_id === s.id) || [];
-    if (comparsas.length > 0) {
-      fatoresConvergentes.push(`Rede criminal catalogada: ${comparsas.length} comparsa(s) ou vínculo(s) associado(s).`);
-    }
-
-    // Clothing / Vestimentas match
-    if (/BLUSA DE FRIO CINZA|MOLETOM CINZA|AGASALHO CINZA/i.test(textNorm)) {
-      score += 15;
-      fatoresConvergentes.push('Vestimenta relatada (blusa de frio cinza) compatível com modus operandi de ocultação e fuga.');
-    }
-
-    // --- G. VEHICLES & WEAPONS USED IN PRIOR CRIMES ---
-    const targetVeic = filterVeicNorm || normalizeStr(armasVeiculos);
-    if (targetVeic && targetVeic.length > 2) {
-      const hasVeicMatch = ocorrencias.some((o: any) => {
-        const veicOc = normalizeStr(o.veiculo_utilizado);
-        return veicOc && (veicOc.includes(targetVeic) || targetVeic.includes(veicOc) || (/MOTO/i.test(targetVeic) && /MOTO|TITAN|FAN|TWISTER/i.test(veicOc)));
-      });
-      if (hasVeicMatch) {
-        score += 25;
-        fatoresConvergentes.push(`Histórico de utilização de veículo similar em delitos anteriores.`);
+    // Proximity via coordinates (Haversine)
+    if (coords && s.enderecos.length > 0) {
+      let minDistKm = Infinity;
+      for (const e of s.enderecos) {
+        if (e.geom_ponto?.lat && e.geom_ponto?.lng) {
+          const dLat = ((e.geom_ponto.lat - coords.lat) * Math.PI) / 180;
+          const dLng = ((e.geom_ponto.lng - coords.lng) * Math.PI) / 180;
+          const a =
+            Math.sin(dLat / 2) ** 2 +
+            Math.cos((coords.lat * Math.PI) / 180) *
+              Math.cos((e.geom_ponto.lat * Math.PI) / 180) *
+              Math.sin(dLng / 2) ** 2;
+          const dKm = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+          if (dKm < minDistKm) minDistKm = dKm;
+        }
+      }
+      if (minDistKm <= 1.2) {
+        territorioPoints += 35;
+        convergentes.push(`Proximidade geográfica imediata (${minDistKm.toFixed(1)} km do local do fato)`);
+      } else if (minDistKm <= 3.0) {
+        territorioPoints += 20;
+        convergentes.push(`Atuação dentro do perímetro tático (${minDistKm.toFixed(1)} km)`);
       }
     }
 
-    // --- H. CRIME REINCIDENCE & MODUS OPERANDI ---
-    const hasHomicideHistory = ocorrencias.some((o: any) => /homic[ií]dio|matou|tentativa|execu/i.test(o.tipificacao_penal || ''));
-    if (hasHomicideHistory && /homic[ií]dio/i.test(tipificacao)) {
-      score += 20;
-      fatoresConvergentes.push('Reincidência criminal: passagens anteriores por crimes contra a vida (Homicídio).');
+    // Check if none of the suspect addresses match a strictly specified bairro
+    if (filters?.bairro && territorioPoints === 0 && suspectBairros.length > 0) {
+      divergentes.push(`Bairro filtrado (${filters.bairro}) não consta nos endereços cadastrados (${s.enderecos.map((e) => e.bairro).slice(0, 2).join(', ')})`);
     }
 
-    const hasRobberyHistory = ocorrencias.some((o: any) => /roubo|assalto|157/i.test(o.tipificacao_penal || ''));
-    if (hasRobberyHistory && (/roubo/i.test(tipificacao) || /roubo/i.test(textNorm))) {
-      score += 25;
-      fatoresConvergentes.push('Reincidência criminal: histórico de crimes patrimoniais violentos (Roubo Art. 157).');
-      if (/MULHER|FEMININ|PEDESTRE|TRANSEUNTE/i.test(textNorm)) {
-        fatoresConvergentes.push('Modus operandi convergente: abordagem predatória a transeuntes / pedestres.');
+    const territorioSubscore = clamp(territorioPoints);
+
+    // Axis E: Modus Operandi, Armas, Veículos & Reincidência (0–100 subscore)
+    let moPoints = 0;
+    const suspectOccText = normalizeText(
+      s.ocorrencias
+        .map((o) => `${o.tipificacao_penal} ${o.modus_operandi} ${o.armas_utilizadas} ${o.veiculo_utilizado} ${o.descricao_fato}`)
+        .join(' ')
+    );
+
+    // Same crime type / tipificação
+    const crimeTypePairs: Array<[string, string[]]> = [
+      ['Homicídio', ['HOMICIDIO', '121', 'DISPARO', 'EXECUCAO']],
+      ['Roubo', ['ROUBO', '157', 'ASSALTO', 'CARGA']],
+      ['Tráfico', ['TRAFICO', 'ENTORPECENTE', 'DROGA', '33']],
+      ['Furto', ['FURTO', '155', 'ARROMBAMENTO']],
+      ['Porte de Arma', ['ARMA', 'PORTE', '10.826', 'PISTOLA', 'REVOLVER']],
+      ['Receptação/Veículo', ['RECEPTACAO', 'ADULTERADO', 'CLONADO']],
+    ];
+    for (const [label, pats] of crimeTypePairs) {
+      if (hasAnyWord(normalizeText(tipificacao), pats) && hasAnyWord(suspectOccText, pats)) {
+        moPoints += 34;
+        convergentes.push(`Reincidência na mesma natureza penal (${label})`);
+        break;
       }
     }
 
-    const hasTrafficHistory = ocorrencias.some((o: any) => /tr[aá]fico|entorpecente|33/i.test(o.tipificacao_penal || ''));
-    if (hasTrafficHistory && /tr[aá]fico/i.test(tipificacao)) {
-      score += 20;
-      fatoresConvergentes.push('Reincidência: histórico de liderança/atuação no tráfico de drogas.');
+    // Vehicles
+    if (targetVehicleTokens.length > 0) {
+      const matchedVeh = targetVehicleTokens.filter(
+        (tok) => tok.length >= 3 && suspectOccText.includes(tok)
+      );
+      if (matchedVeh.length > 0) {
+        moPoints += Math.min(35, 18 + matchedVeh.length * 10);
+        convergentes.push(`Histórico com veículo compatível (${matchedVeh.slice(0, 3).join(', ')})`);
+      }
     }
 
-    // --- I. BNMP ARREST WARRANT & RISK LEVEL ---
-    if (s.status_mandado_prisao) {
-      score += 15;
-      fatoresConvergentes.push('Infrator foragido da Justiça com Mandado de Prisão Ativo (BNMP).');
-    }
-    if (s.periculosidade === 'Extrema' || s.periculosidade === 'Alta') {
-      score += 10;
-      fatoresConvergentes.push(`Perfil de alta periculosidade tática (${s.periculosidade}).`);
-    }
-
-    // Base score for being an active monitored suspect in the battalion
-    if (fatoresConvergentes.length > 0 && score < 30) {
-      score = 30;
+    // Weapons
+    if (targetWeaponTokens.length > 0) {
+      const matchedWeap = targetWeaponTokens.filter(
+        (tok) => tok.length >= 3 && suspectOccText.includes(tok)
+      );
+      if (matchedWeap.length > 0) {
+        moPoints += Math.min(30, 15 + matchedWeap.length * 8);
+        convergentes.push(`Emprego recorrente de armamento compatível (${matchedWeap.slice(0, 3).join(', ')})`);
+      }
     }
 
-    // Cap score at 98%
-    score = Math.min(Math.max(score, 0), 98);
-
-    if (fatoresConvergentes.length === 0) {
-      fatoresDivergentes.push('Sem citação nominal ou correspondência imediata no relato inicial.');
-      fatoresDivergentes.push('Sem registros prévios no mesmo endereço/bairro.');
+    // Comparsas / Facção / Mandado
+    let faccaoPoints = 0;
+    const suspectFacNorm = normalizeText(s.gangue_faccao || '');
+    if (targetFaccao) {
+      if (suspectFacNorm && (suspectFacNorm.includes(targetFaccao) || targetFaccao.includes(suspectFacNorm))) {
+        faccaoPoints += 75;
+        convergentes.push(`Vínculo confirmado com facção/gangue filtrada (${s.gangue_faccao})`);
+      } else {
+        divergentes.push(`Facção cadastrada (${s.gangue_faccao || 'Sem facção'}) diverge do filtro "${filters?.faccao}"`);
+      }
+    } else if (suspectFacNorm && suspectFacNorm.length >= 3 && fullText.includes(suspectFacNorm)) {
+      faccaoPoints += 65;
+      convergentes.push(`Facção "${s.gangue_faccao}" citada no relato`);
     }
 
-    let justificativa = '';
-    let recomendacao = '';
-
-    if (isDirectHit || score >= 80) {
-      justificativa = `Alta probabilidade de autoria/coautoria. O infrator ${s.nome_completo} (${s.vulgo}) possui forte convergência tática com a dinâmica do fato, características físicas/tatuagens e vinculação ao grupo criminoso ${s.gangue_faccao || 'local'}.`;
-      recomendacao = `Urgência Operacional: Solicitar mandado de busca e apreensão/prisão, intensificar patrulhamento velado e orientar guarnições do Tático Móvel e GEPMOR.`;
-    } else if (score >= 50) {
-      justificativa = `Compatibilidade tática relevante. Infrator possui atuação territorial mapeada no setor ou histórico de modus operandi similar.`;
-      recomendacao = `Realizar checagem de álibi, monitorar pontos de venda de drogas vinculados e apresentar fotografia em álbum de reconhecimento.`;
-    } else {
-      justificativa = `Compatibilidade preliminar. Suspeito fichado na área de abrangência do 35º BPM.`;
-      recomendacao = `Manter monitoramento de rotina e checagem de antecedentes durante abordagens.`;
+    // Check if any known accomplice's vulgo is mentioned in narrative
+    for (const comp of s.comparsas || []) {
+      const compAliases = splitAliases(comp.comparsa?.vulgo);
+      const hitComp = compAliases.find((al) => al.length >= 3 && hasAnyWord(fullText, [al]));
+      if (hitComp) {
+        faccaoPoints += 45;
+        convergentes.push(`Comparsa vinculado ("${hitComp}") citado na narrativa do fato`);
+        break;
+      }
     }
 
-    // Include suspect if score > 20 or if user applied filters and suspect matched, or top candidates
-    if (score >= 25 || isDirectHit || fatoresConvergentes.length > 0) {
-      matchedSuspects.push({
-        infrator_id: s.id,
-        nome_completo: s.nome_completo,
-        vulgo: s.vulgo || 'S/V',
-        score_compatibilidade: score,
-        fatores_convergentes: fatoresConvergentes.length > 0 ? fatoresConvergentes : ['Infrator fichado na área do 35º BPM'],
-        fatores_divergentes: fatoresDivergentes,
-        justificativa_analitica: justificativa,
-        recomendacao_operacional: recomendacao,
-        suspect_details: s
+    if (hasAnyWord(fullText, ['GUERRA DE FACCOES', 'FACCAO', 'GANGUE', 'BONDE', 'COMANDO']) && suspectFacNorm && suspectFacNorm !== 'SEM FACCAO') {
+      faccaoPoints += 25;
+      convergentes.push(`Integrante de organização/gangue ativa (${s.gangue_faccao})`);
+    }
+
+    const moSubscore = clamp(moPoints);
+    const faccaoSubscore = clamp(faccaoPoints);
+
+    // Weighted overall score — dynamic weights based on which evidence dimensions exist in the query
+    let weightedSum = identityBonus;
+    let totalWeight = 0;
+
+    if (hasAnyMarkCriteria) {
+      weightedSum += marksSubscore * 0.34;
+      totalWeight += 0.34;
+    }
+    if (hasAnyPhysicalCriteria) {
+      weightedSum += fisicoSubscore * 0.24;
+      totalWeight += 0.24;
+    }
+    if (targetBairroNorm || targetLogradouroTokens.length > 0 || targetFugaTokens.length > 0 || coords) {
+      weightedSum += territorioSubscore * 0.22;
+      totalWeight += 0.22;
+    }
+    if (moSubscore > 0 || safeNarrative.trim().length > 15 || filters?.veiculo || filters?.armas) {
+      weightedSum += moSubscore * 0.14;
+      totalWeight += 0.14;
+    }
+    if (targetFaccao || faccaoSubscore > 0) {
+      weightedSum += faccaoSubscore * 0.16;
+      totalWeight += 0.16;
+    }
+
+    let finalScore = 0;
+    if (totalWeight > 0) {
+      const normalizedAxisScore = (weightedSum - identityBonus) / totalWeight;
+      finalScore = clamp(normalizedAxisScore + identityBonus * 0.7, 0, 98);
+    } else if (identityBonus > 0) {
+      finalScore = clamp(45 + identityBonus, 0, 98);
+    }
+
+    // Apply strict penalty if contradictions outweigh convergences
+    if (divergentes.length > 0 && convergentes.length === 0) {
+      finalScore = Math.min(finalScore, 15);
+    } else if (divergentes.length >= 2 && finalScore > 65 && identityBonus === 0) {
+      finalScore = Math.max(25, finalScore - divergentes.length * 8);
+    }
+
+    // Small operational priority tie-breaker for active warrant ONLY if there is real convergence
+    if (s.status_mandado_prisao && convergentes.length > 0) {
+      finalScore = clamp(finalScore + 3, 0, 99);
+      convergentes.push('Mandado de prisão ativo no sistema');
+    }
+
+    const subscores: SubscoresCaracteristicos = {
+      fisico_biotipo: fisicoSubscore,
+      tatuagens_cicatrizes: marksSubscore,
+      territorio_rota: territorioSubscore,
+      modus_operandi_reincidencia: moSubscore,
+      vinculos_faccao: faccaoSubscore,
+    };
+
+    const nivel_compatibilidade: 'ALTA' | 'MEDIA' | 'BAIXA' =
+      finalScore >= 72 ? 'ALTA' : finalScore >= 45 ? 'MEDIA' : 'BAIXA';
+
+    const situacaoAtual = (s.situacao_atual || (s.status_mandado_prisao ? 'FORAGIDO' : 'EM_LIBERDADE')).toUpperCase();
+    const situacaoWarning =
+      situacaoAtual === 'PRESO'
+        ? ' [ATENÇÃO: CONSTAVA PRESO — VERIFICAR ALVARÁ/SAÍDA TEMPORÁRIA]'
+        : situacaoAtual === 'MORTO'
+        ? ' [ATENÇÃO: ÓBITO REGISTRADO — DESCARTAR AUTORIA DIRETA]'
+        : '';
+
+    const justificativa =
+      convergentes.length > 0
+        ? `Compatibilidade ${nivel_compatibilidade} (${finalScore}%) sustentada por ${convergentes.length} ponto(s) convergente(s): ${convergentes.slice(0, 3).join('; ')}.${divergentes.length > 0 ? ` Divergências anotadas: ${divergentes.slice(0, 2).join('; ')}.` : ''}${situacaoWarning}`
+        : `Baixa aderência aos descritores informados.${situacaoWarning}`;
+
+    const recomendacao =
+      situacaoAtual === 'MORTO'
+        ? 'Alvo consta com óbito registrado; avaliar vínculo com antigos comparsas/facção.'
+        : finalScore >= 75
+        ? `${s.status_mandado_prisao ? 'MANDADO DE PRISÃO ATIVO — PRIORIDADE MÁXIMA! ' : ''}Apresentar álbum fotográfico (incluindo fotos de tatuagens/marcas) à vítima/testemunha e direcionar patrulhamento a ${s.enderecos[0]?.bairro || bairro}.`
+        : finalScore >= 45
+        ? `Realizar checagem secundária com equipe de inteligência do 35º BPM, conferindo câmeras e vínculos em ${s.enderecos[0]?.bairro || bairro}.`
+        : `Manter apenas como referência secundária; aguardar novos elementos do B.O. ou imagem para biometria facial.`;
+
+    return {
+      infrator_id: s.id,
+      nome_completo: s.nome_completo,
+      vulgo: s.vulgo,
+      score_compatibilidade: finalScore,
+      nivel_compatibilidade,
+      subscores_caracteristicos: subscores,
+      fatores_convergentes: convergentes,
+      fatores_divergentes: divergentes,
+      justificativa_analitica: justificativa,
+      recomendacao_operacional: recomendacao,
+      suspect_details: s,
+      _hasEvidence: convergentes.length > 0,
+    };
+  });
+
+  // Sort by score descending, keeping candidates with meaningful convergence
+  scoredSuspects.sort((a, b) => b.score_compatibilidade - a.score_compatibilidade);
+
+  const filteredMatches = scoredSuspects
+    .filter((item) => item._hasEvidence && item.score_compatibilidade >= 22)
+    .slice(0, 8)
+    .map(({ _hasEvidence, ...rest }) => rest);
+
+  // 6. Cross-reference synced Google Sheets Highlight Records (Registros de Destaque)
+  const registrosCorrelatos: RegistroDestaqueCorrelato[] = [];
+  if (registrosDestaque && registrosDestaque.length > 0) {
+    const topSuspectNames = filteredMatches.slice(0, 4).flatMap((m) => [
+      normalizeText(m.nome_completo),
+      ...splitAliases(m.vulgo),
+    ]);
+
+    const scoredHighlights = registrosDestaque
+      .map((r) => {
+        let hitScore = 0;
+        const motivos: string[] = [];
+        const rBairro = normalizeText(r.bairro || '');
+        const rLog = normalizeText(r.logradouro || '');
+        const rEnvolvidos = normalizeText(`${r.envolvidos_raw || ''} ${(r.envolvidos_nomes || []).join(' ')}`);
+        const rNat = normalizeText(`${r.natureza_original || ''} ${r.categoria || ''} ${r.resumo_fato || ''}`);
+
+        if (targetBairroNorm && rBairro && (rBairro.includes(targetBairroNorm) || targetBairroNorm.includes(rBairro))) {
+          hitScore += 35;
+          motivos.push(`Mesmo bairro (${r.bairro})`);
+        }
+        if (targetLogradouroTokens.length > 0 && targetLogradouroTokens.some((t) => t.length >= 4 && rLog.includes(t))) {
+          hitScore += 30;
+          motivos.push(`Logradouro correlato (${r.logradouro})`);
+        }
+        const matchedTarget = topSuspectNames.find((n) => n.length >= 4 && rEnvolvidos.includes(n));
+        if (matchedTarget) {
+          hitScore += 50;
+          motivos.push(`Envolvido citado ("${matchedTarget}")`);
+        }
+        if (
+          (tipificacao.includes('Homicídio') && rNat.includes('HOMICIDIO')) ||
+          (tipificacao.includes('Roubo') && rNat.includes('ROUBO')) ||
+          (tipificacao.includes('Tráfico') && rNat.includes('TRAFICO')) ||
+          (tipificacao.includes('Furto') && rNat.includes('FURTO')) ||
+          (tipificacao.includes('Arma') && rNat.includes('ARMA'))
+        ) {
+          hitScore += 20;
+          motivos.push(`Mesma natureza (${r.categoria})`);
+        }
+
+        return { r, hitScore, motivos };
+      })
+      .filter((x) => x.hitScore >= 40)
+      .sort((a, b) => b.hitScore - a.hitScore)
+      .slice(0, 6);
+
+    for (const item of scoredHighlights) {
+      registrosCorrelatos.push({
+        id: item.r.id,
+        numero_bo: item.r.numero_bo,
+        data_fato: item.r.data_fato,
+        categoria: item.r.categoria,
+        natureza_original: item.r.natureza_original,
+        bairro: item.r.bairro,
+        logradouro: item.r.logradouro,
+        envolvidos_raw: item.r.envolvidos_raw,
+        motivo_correlacao: item.motivos.join(' • '),
       });
     }
   }
 
-  // Sort by highest compatibility
-  matchedSuspects.sort((a, b) => b.score_compatibilidade - a.score_compatibilidade);
+  // 7. Alerta de Reincidência no Perímetro
+  const topScore = filteredMatches[0]?.score_compatibilidade || 0;
+  const nivelAlerta: 'ALTO' | 'MEDIO' | 'BAIXO' =
+    topScore >= 75 || registrosCorrelatos.length >= 3
+      ? 'ALTO'
+      : topScore >= 45 || registrosCorrelatos.length >= 1
+      ? 'MEDIO'
+      : 'BAIXO';
 
-  // 6. Risk Assessment & Reincidence Alert
-  const highestScore = matchedSuspects.length > 0 ? matchedSuspects[0].score_compatibilidade : 0;
-  let nivelAlerta: 'ALTO' | 'MEDIO' | 'BAIXO' = 'MEDIO';
-  let observacaoAlerta = '';
-
-  if (highestScore >= 70 || /homic[ií]dio|execu[çc]|guerra|fac[çc][aã]o|amea[çc]as da gangue|disparos/i.test(text)) {
-    nivelAlerta = 'ALTO';
-    observacaoAlerta = `ALERTA VERMELHO: Ocorrência de alta gravidade no Bairro ${bairro}. Indicativo de ação violenta ou disputa armada entre células rivais (ex: Muleta / Campão). Recomendado reforço imediato de patrulhamento com Tático Móvel e GEPMOR.`;
-  } else if (highestScore >= 45) {
-    nivelAlerta = 'MEDIO';
-    observacaoAlerta = `ALERTA AMARELO: Ocorrência tática relevante com suspeitos cadastrados atuantes no setor ${bairro}. Intensificar abordagens e monitoramento de esconderijos.`;
-  } else {
-    nivelAlerta = 'BAIXO';
-    observacaoAlerta = `ALERTA VERDE: Ocorrência sem indício imediato de disputa entre facções hegemônicas. Proceder com diligências preliminares de praxe.`;
-  }
+  const observacaoAlerta =
+    filteredMatches.length > 0
+      ? `Foram identificados ${filteredMatches.length} alvo(s) compatível(is) no banco do 35º BPM (maior score: ${topScore}% — ${filteredMatches[0].nome_completo} / "${filteredMatches[0].vulgo}")${registrosCorrelatos.length > 0 ? ` e ${registrosCorrelatos.length} ocorrência(s) correlata(s) nos Registros de Destaque` : ''}.`
+      : 'Nenhum infrator atingiu compatibilidade relevante com os descritores fornecidos. Amplie os filtros ou anexe uma foto para análise multimodal.';
 
   return {
     ocorrencia_processada: {
       municipio,
       bairro,
-      logradouro,
+      logradouro: logradouro || undefined,
       tipificacao,
-      modus_operandi_resumo: moResumo,
+      modus_operandi_resumo:
+        safeNarrative.trim().slice(0, 260) ||
+        `Triagem direcionada por filtros táticos (${filterSummaryParts.join(' | ')})`,
       caracteristicas_declaradas: {
-        pele: peleExtracted || 'Não especificada no texto',
-        altura: alturaExtracted || 'Não informada',
-        compleicao: compleicaoExtracted || 'Não informada',
-        vestimentas: vestimentasExtracted,
-        sinais_particulares: sinaisParticulares,
-        tatuagens: tatuagensExtracted || 'Não declaradas',
-        cicatrizes: cicatrizesExtracted || 'Não declaradas',
-        armas_veiculos: armasVeiculos,
-        rota_fuga: rotaFugaExtracted || 'Não informada',
-        desafetos_comparsas: desafetosComparsas || 'Não especificados no registro inicial'
-      }
+        pele: peleLabel,
+        altura: alturaLabel || undefined,
+        compleicao: compleicaoLabel !== 'Não declarada' ? compleicaoLabel : undefined,
+        vestimentas,
+        tatuagens: combinedTattooText || (targetTattooMotifs.length > 0 ? targetTattooMotifs.join(', ') : undefined),
+        cicatrizes: combinedScarText || (targetScarTypes.length > 0 ? targetScarTypes.join(', ') : undefined),
+        sinais_particulares:
+          filters?.sinais_particulares ||
+          (targetSignGroups.length > 0 ? targetSignGroups.join(', ') : 'Nenhum especificado'),
+        armas_veiculos: armasVeiculosSummary,
+        rota_fuga: rotaFuga || 'Não informada',
+        desafetos_comparsas: filters?.faccao || undefined,
+      },
     },
-    cruzamento_suspeitos: matchedSuspects,
+    cruzamento_suspeitos: filteredMatches,
     alerta_reincidencia_perimetro: {
       nivel_alerta: nivelAlerta,
-      observacao: observacaoAlerta
-    }
+      observacao: observacaoAlerta,
+    },
+    registros_destaque_correlatos: registrosCorrelatos.length > 0 ? registrosCorrelatos : undefined,
+    motor_utilizado: 'MOTOR_HEURISTICO_LOCAL',
   };
 }

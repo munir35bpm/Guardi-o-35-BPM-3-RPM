@@ -115,6 +115,12 @@ export async function syncServerWithFirestore(): Promise<void> {
 
   try {
     console.log('🔄 Sincronizando servidor com Firestore...');
+    const withTimeout = <T>(p: Promise<T>, fallback: T, ms = 3500): Promise<T> =>
+      Promise.race([
+        p.catch(() => fallback),
+        new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+      ]);
+
     const [
       firestoreInfratores,
       firestoreEnderecos,
@@ -124,13 +130,13 @@ export async function syncServerWithFirestore(): Promise<void> {
       firestoreVinculos,
       firestoreOrcrim,
     ] = await Promise.all([
-      fetchInfratores().catch(() => [] as Infrator[]),
-      fetchEnderecos().catch(() => [] as EnderecoAtuacao[]),
-      fetchOcorrencias().catch(() => [] as OcorrenciaCriminal[]),
-      fetchGangAreas().catch(() => [] as GangAreaZone[]),
-      fetchInfratorOcorrencias().catch(() => [] as InfratorOcorrencia[]),
-      fetchVinculos().catch(() => [] as VinculoComparsa[]),
-      fetchOrcrimOrganogramas().catch(() => [] as OrcrimData[]),
+      withTimeout(fetchInfratores(), [] as Infrator[]),
+      withTimeout(fetchEnderecos(), [] as EnderecoAtuacao[]),
+      withTimeout(fetchOcorrencias(), [] as OcorrenciaCriminal[]),
+      withTimeout(fetchGangAreas(), [] as GangAreaZone[]),
+      withTimeout(fetchInfratorOcorrencias(), [] as InfratorOcorrencia[]),
+      withTimeout(fetchVinculos(), [] as VinculoComparsa[]),
+      withTimeout(fetchOrcrimOrganogramas(), [] as OrcrimData[]),
     ]);
 
     if (firestoreInfratores.length > 0) {
@@ -169,8 +175,8 @@ export async function syncServerWithFirestore(): Promise<void> {
     if (firestoreGangAreas.length > 0) {
       db.gang_areas = firestoreGangAreas;
       console.log(`✅ ${firestoreGangAreas.length} áreas de gangue carregadas do Firestore.`);
-    } else {
-      // Seed default gang areas if Firestore was empty
+    } else if (db.gang_areas.length === 0) {
+      // Seed default gang areas only if neither disk cache nor Firestore had zones
       db.gang_areas = DEFAULT_GANG_AREAS_35BPM;
       saveGangAreasBatch(DEFAULT_GANG_AREAS_35BPM, true).catch(() => null);
       console.log(`📍 Áreas de gangue padrão do 35º BPM inicializadas (${DEFAULT_GANG_AREAS_35BPM.length} zonas).`);
@@ -203,6 +209,7 @@ export async function syncServerWithFirestore(): Promise<void> {
     if (db.gang_areas.length === 0) {
       db.gang_areas = DEFAULT_GANG_AREAS_35BPM;
     }
+    hasInitialSyncRun = true;
   }
 }
 
@@ -210,7 +217,60 @@ export async function syncServerWithFirestore(): Promise<void> {
  * Middleware or helper to ensure data is loaded before responding
  */
 export async function ensureServerDataLoaded(): Promise<void> {
-  if (!hasInitialSyncRun || db.infratores.length === 0) {
+  if (!hasInitialSyncRun) {
+    loadDatabaseFromDiskCache();
     await syncServerWithFirestore();
+  } else if (db.infratores.length === 0) {
+    loadDatabaseFromDiskCache();
+  }
+}
+
+// ==========================================
+// REGISTROS DE DESTAQUE & SHEETS CONFIG DISK CACHE
+// ==========================================
+
+const DESTAQUES_FILE = path.join(DATA_DIR, 'registros-destaque.json');
+const SHEETS_CONFIG_FILE = path.join(DATA_DIR, 'sheets-config.json');
+
+export function loadRegistrosDestaqueFromDisk(): any[] {
+  try {
+    if (fs.existsSync(DESTAQUES_FILE)) {
+      const raw = fs.readFileSync(DESTAQUES_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    console.warn('Erro ao ler registros-destaque do disco:', err);
+  }
+  return [];
+}
+
+export function saveRegistrosDestaqueToDisk(records: any[]): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(DESTAQUES_FILE, JSON.stringify(records, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('Erro ao salvar registros-destaque no disco:', err);
+  }
+}
+
+export function loadSheetsConfigFromDisk(): any | null {
+  try {
+    if (fs.existsSync(SHEETS_CONFIG_FILE)) {
+      const raw = fs.readFileSync(SHEETS_CONFIG_FILE, 'utf-8');
+      return JSON.parse(raw);
+    }
+  } catch (err) {
+    console.warn('Erro ao ler sheets-config do disco:', err);
+  }
+  return null;
+}
+
+export function saveSheetsConfigToDisk(config: any): void {
+  try {
+    ensureDataDir();
+    fs.writeFileSync(SHEETS_CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('Erro ao salvar sheets-config no disco:', err);
   }
 }

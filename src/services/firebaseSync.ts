@@ -82,117 +82,144 @@ export async function initFirebaseSync(onDataChange?: () => void): Promise<void>
   isInitialized = true;
 
   try {
-    // 1. Fetch current data from Firestore
+    const withTimeout = <T>(p: Promise<T>, fallback: T, ms = 3500): Promise<T> =>
+      Promise.race([
+        p.catch(() => fallback),
+        new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+      ]);
+
+    // 1. Fetch current data from Firestore (with timeout so disabled/offline Firestore never hangs)
     const [infratores, enderecos, ocorrencias, vinculos, gangAreas, infratorOcorrencias, orcrimList] = await Promise.all([
-      fetchInfratores().catch(() => []),
-      fetchEnderecos().catch(() => []),
-      fetchOcorrencias().catch(() => []),
-      fetchVinculos().catch(() => []),
-      fetchGangAreas().catch(() => []),
-      fetchInfratorOcorrencias().catch(() => []),
-      fetchOrcrimOrganogramas().catch(() => []),
+      withTimeout(fetchInfratores(), [] as Infrator[]),
+      withTimeout(fetchEnderecos(), [] as EnderecoAtuacao[]),
+      withTimeout(fetchOcorrencias(), [] as OcorrenciaCriminal[]),
+      withTimeout(fetchVinculos(), [] as VinculoComparsa[]),
+      withTimeout(fetchGangAreas(), [] as GangAreaZone[]),
+      withTimeout(fetchInfratorOcorrencias(), [] as InfratorOcorrencia[]),
+      withTimeout(fetchOrcrimOrganogramas(), [] as OrcrimData[]),
     ]);
 
-    // Populate local in-memory DB with Firestore data
+    let hasAnyFirestoreData = false;
+
+    // Populate local in-memory DB with Firestore data ONLY when Firestore returned actual documents
     if (infratores.length > 0) {
+      hasAnyFirestoreData = true;
       db.infratores = infratores;
       db.caracteristicas_fisicas = infratores
         .filter((i: any) => i.fisicas)
         .map((i: any) => i.fisicas);
     }
 
-    // Filter and clean orphaned addresses (addresses for suspects that were deleted)
-    const validSuspectIds = new Set((infratores || []).map((i: any) => i.id));
-    const activeEnderecos = (enderecos || []).filter((addr: EnderecoAtuacao) => {
-      if (!addr) return false;
-      if (addr.infrator_id) {
-        return validSuspectIds.has(addr.infrator_id);
-      }
-      return false;
-    });
+    if (enderecos.length > 0) {
+      hasAnyFirestoreData = true;
+      const activeSuspectList = infratores.length > 0 ? infratores : db.infratores;
+      const validSuspectIds = new Set((activeSuspectList || []).map((i: any) => i.id));
+      const activeEnderecos = (enderecos || []).filter((addr: EnderecoAtuacao) => {
+        if (!addr) return false;
+        if (addr.infrator_id) {
+          return validSuspectIds.size === 0 || validSuspectIds.has(addr.infrator_id);
+        }
+        return false;
+      });
 
-    // Clean up orphaned address records from Firestore
-    const orphanedAddrs = (enderecos || []).filter((addr: EnderecoAtuacao) => {
-      if (!addr || !addr.id) return false;
-      return !addr.infrator_id || !validSuspectIds.has(addr.infrator_id);
-    });
-    if (orphanedAddrs.length > 0) {
-      for (const orphan of orphanedAddrs) {
-        if (orphan.id) {
-          removeEndereco(orphan.id).catch(() => null);
+      // Clean up orphaned address records from Firestore only if we actually loaded suspects from Firestore
+      if (infratores.length > 0) {
+        const orphanedAddrs = (enderecos || []).filter((addr: EnderecoAtuacao) => {
+          if (!addr || !addr.id) return false;
+          return !addr.infrator_id || !validSuspectIds.has(addr.infrator_id);
+        });
+        if (orphanedAddrs.length > 0) {
+          for (const orphan of orphanedAddrs) {
+            if (orphan.id) {
+              removeEndereco(orphan.id).catch(() => null);
+            }
+          }
+        }
+      }
+
+      const { unique, duplicatesToDelete } = deduplicateAddresses(activeEnderecos);
+      if (unique.length > 0) {
+        db.enderecos_atuacao = unique;
+      }
+      if (duplicatesToDelete.length > 0) {
+        for (const dupId of duplicatesToDelete) {
+          removeEndereco(dupId).catch(() => null);
         }
       }
     }
 
-    const { unique, duplicatesToDelete } = deduplicateAddresses(activeEnderecos);
-    db.enderecos_atuacao = unique;
-    if (duplicatesToDelete.length > 0) {
-      for (const dupId of duplicatesToDelete) {
-        removeEndereco(dupId).catch(() => null);
+    // Occurrences & Links — only apply when Firestore returned occurrences, links, or suspects
+    if (ocorrencias.length > 0 || infratorOcorrencias.length > 0 || infratores.length > 0) {
+      hasAnyFirestoreData = true;
+      const ocMap = new Map<string, OcorrenciaCriminal>();
+      // Preserve existing API-loaded occurrences if Firestore had none
+      for (const oc of db.ocorrencias_criminais) {
+        if (oc && oc.id) ocMap.set(oc.id, oc);
       }
-    }
-
-    // Occurrences
-    const ocMap = new Map<string, OcorrenciaCriminal>();
-    for (const oc of ocorrencias) {
-      if (oc && oc.id) {
-        ocMap.set(oc.id, oc);
+      for (const oc of ocorrencias) {
+        if (oc && oc.id) {
+          ocMap.set(oc.id, oc);
+        }
       }
-    }
 
-    // Infrator-Ocorrencia links
-    const linkList: InfratorOcorrencia[] = [...infratorOcorrencias];
+      const linkList: InfratorOcorrencia[] =
+        infratorOcorrencias.length > 0 ? [...infratorOcorrencias] : [...db.infrator_ocorrencia];
 
-    // For any infrator with embedded ocorrencias, sync them into occurrence and link state
-    for (const inf of infratores) {
-      const embeddedOcs = (inf as any).ocorrencias;
-      if (Array.isArray(embeddedOcs) && embeddedOcs.length > 0) {
-        for (const emb of embeddedOcs) {
-          if (!emb) continue;
-          const ocId = emb.id || `oc-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
-          if (!ocMap.has(ocId)) {
-            const newOc: OcorrenciaCriminal = {
-              id: ocId,
-              numero_bo: emb.numero_bo || 'S/N',
-              data_hora: emb.data_hora || new Date().toISOString(),
-              tipificacao_penal: emb.tipificacao_penal || 'Não informada',
-              descricao_fato: emb.descricao_fato || '',
-              modus_operandi: emb.modus_operandi || '',
-              armas_utilizadas: emb.armas_utilizadas || '',
-              veiculo_utilizado: emb.veiculo_utilizado || '',
-              geom_crime: emb.geom_crime || {
-                lat: emb.lat !== undefined ? Number(emb.lat) : -19.7712,
-                lng: emb.lng !== undefined ? Number(emb.lng) : -43.8564,
-              }
-            };
-            ocMap.set(ocId, newOc);
-            // Save to firestore in background
-            saveOcorrencia(newOc).catch(() => null);
-          }
+      for (const inf of infratores) {
+        const embeddedOcs = (inf as any).ocorrencias;
+        if (Array.isArray(embeddedOcs) && embeddedOcs.length > 0) {
+          for (const emb of embeddedOcs) {
+            if (!emb) continue;
+            const ocId = emb.id || `oc-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+            if (!ocMap.has(ocId)) {
+              const newOc: OcorrenciaCriminal = {
+                id: ocId,
+                numero_bo: emb.numero_bo || 'S/N',
+                data_hora: emb.data_hora || new Date().toISOString(),
+                tipificacao_penal: emb.tipificacao_penal || 'Não informada',
+                descricao_fato: emb.descricao_fato || '',
+                modus_operandi: emb.modus_operandi || '',
+                armas_utilizadas: emb.armas_utilizadas || '',
+                veiculo_utilizado: emb.veiculo_utilizado || '',
+                geom_crime: emb.geom_crime || {
+                  lat: emb.lat !== undefined ? Number(emb.lat) : -19.7712,
+                  lng: emb.lng !== undefined ? Number(emb.lng) : -43.8564,
+                }
+              };
+              ocMap.set(ocId, newOc);
+              saveOcorrencia(newOc).catch(() => null);
+            }
 
-          const alreadyLinked = linkList.some(
-            (l) => l.infrator_id === inf.id && (l.ocorrencia_id === ocId || l.ocorrencia_id === emb.numero_bo)
-          );
-          if (!alreadyLinked) {
-            const newLink: InfratorOcorrencia = {
-              infrator_id: inf.id,
-              ocorrencia_id: ocId,
-              papel_no_crime: emb.papel || emb.papel_no_crime || 'Autor',
-            };
-            linkList.push(newLink);
-            saveInfratorOcorrencia(inf.id, ocId, newLink.papel_no_crime).catch(() => null);
+            const alreadyLinked = linkList.some(
+              (l) => l.infrator_id === inf.id && (l.ocorrencia_id === ocId || l.ocorrencia_id === emb.numero_bo)
+            );
+            if (!alreadyLinked) {
+              const newLink: InfratorOcorrencia = {
+                infrator_id: inf.id,
+                ocorrencia_id: ocId,
+                papel_no_crime: emb.papel || emb.papel_no_crime || 'Autor',
+              };
+              linkList.push(newLink);
+              saveInfratorOcorrencia(inf.id, ocId, newLink.papel_no_crime).catch(() => null);
+            }
           }
         }
       }
-    }
 
-    db.ocorrencias_criminais = Array.from(ocMap.values());
-    db.infrator_ocorrencia = linkList;
+      if (ocMap.size > 0) {
+        db.ocorrencias_criminais = Array.from(ocMap.values());
+      }
+      if (linkList.length > 0) {
+        db.infrator_ocorrencia = linkList;
+      }
+    }
 
     if (vinculos.length > 0) {
+      hasAnyFirestoreData = true;
       db.vinculos_comparsas = vinculos;
     }
     if (gangAreas.length > 0) {
+      hasAnyFirestoreData = true;
       db.gang_areas = gangAreas;
     } else if (db.gang_areas.length === 0) {
       db.gang_areas = DEFAULT_GANG_AREAS_35BPM;
@@ -200,6 +227,7 @@ export async function initFirebaseSync(onDataChange?: () => void): Promise<void>
 
     // Populate ORCRIM Organograms
     if (orcrimList && orcrimList.length > 0) {
+      hasAnyFirestoreData = true;
       db.orcrim_organogramas = orcrimList;
       if (typeof window !== 'undefined' && window.localStorage) {
         try {
@@ -233,85 +261,87 @@ export async function initFirebaseSync(onDataChange?: () => void): Promise<void>
       }
     }
 
-    if (onDataChange) {
+    if (hasAnyFirestoreData && onDataChange) {
       onDataChange();
     }
 
-    // 2. Setup real-time listeners for live updates
+    // 2. Setup real-time listeners for live updates (never allow empty offline snapshots to wipe API-loaded data)
     subscribeToDatabase({
-      onInfratoresChange: (list) => {
-        if (list) {
-          db.infratores = list;
-          db.caracteristicas_fisicas = list
-            .filter((i: any) => i.fisicas)
-            .map((i: any) => i.fisicas);
-          
-          // Re-validate addresses against active suspects
-          const currentValidIds = new Set(list.map((i: any) => i.id));
-          db.enderecos_atuacao = db.enderecos_atuacao.filter(
-            (a) => a.infrator_id && currentValidIds.has(a.infrator_id)
-          );
+      onInfratoresChange: (list, isFromServer) => {
+        if (!list) return;
+        if (list.length === 0 && (!isFromServer || db.infratores.length > 0)) return;
+        db.infratores = list;
+        db.caracteristicas_fisicas = list
+          .filter((i: any) => i.fisicas)
+          .map((i: any) => i.fisicas);
 
-          // Also check embedded occurrences from incoming snapshot
-          for (const inf of list) {
-            const embedded = (inf as any).ocorrencias;
-            if (Array.isArray(embedded) && embedded.length > 0) {
-              for (const emb of embedded) {
-                if (!emb) continue;
-                const ocId = emb.id;
-                if (ocId && !db.ocorrencias_criminais.some((o) => o.id === ocId)) {
-                  db.ocorrencias_criminais.push({
-                    id: ocId,
-                    numero_bo: emb.numero_bo || 'S/N',
-                    data_hora: emb.data_hora || new Date().toISOString(),
-                    tipificacao_penal: emb.tipificacao_penal || 'Não informada',
-                    descricao_fato: emb.descricao_fato || '',
-                    modus_operandi: emb.modus_operandi || '',
-                    armas_utilizadas: emb.armas_utilizadas || '',
-                    veiculo_utilizado: emb.veiculo_utilizado || '',
-                    geom_crime: emb.geom_crime || {
-                      lat: emb.lat !== undefined ? Number(emb.lat) : -19.7712,
-                      lng: emb.lng !== undefined ? Number(emb.lng) : -43.8564,
-                    }
-                  });
-                }
-                if (ocId && !db.infrator_ocorrencia.some((l) => l.infrator_id === inf.id && l.ocorrencia_id === ocId)) {
-                  db.linkInfratorOcorrencia(inf.id, ocId, emb.papel || emb.papel_no_crime || 'Autor');
-                }
+        // Re-validate addresses against active suspects
+        const currentValidIds = new Set(list.map((i: any) => i.id));
+        db.enderecos_atuacao = db.enderecos_atuacao.filter(
+          (a) => a.infrator_id && currentValidIds.has(a.infrator_id)
+        );
+
+        // Also check embedded occurrences from incoming snapshot
+        for (const inf of list) {
+          const embedded = (inf as any).ocorrencias;
+          if (Array.isArray(embedded) && embedded.length > 0) {
+            for (const emb of embedded) {
+              if (!emb) continue;
+              const ocId = emb.id;
+              if (ocId && !db.ocorrencias_criminais.some((o) => o.id === ocId)) {
+                db.ocorrencias_criminais.push({
+                  id: ocId,
+                  numero_bo: emb.numero_bo || 'S/N',
+                  data_hora: emb.data_hora || new Date().toISOString(),
+                  tipificacao_penal: emb.tipificacao_penal || 'Não informada',
+                  descricao_fato: emb.descricao_fato || '',
+                  modus_operandi: emb.modus_operandi || '',
+                  armas_utilizadas: emb.armas_utilizadas || '',
+                  veiculo_utilizado: emb.veiculo_utilizado || '',
+                  geom_crime: emb.geom_crime || {
+                    lat: emb.lat !== undefined ? Number(emb.lat) : -19.7712,
+                    lng: emb.lng !== undefined ? Number(emb.lng) : -43.8564,
+                  }
+                });
+              }
+              if (ocId && !db.infrator_ocorrencia.some((l) => l.infrator_id === inf.id && l.ocorrencia_id === ocId)) {
+                db.linkInfratorOcorrencia(inf.id, ocId, emb.papel || emb.papel_no_crime || 'Autor');
               }
             }
           }
+        }
 
-          if (onDataChange) onDataChange();
-        }
+        if (onDataChange) onDataChange();
       },
-      onEnderecosChange: (list) => {
-        if (list) {
-          const currentValidIds = new Set(db.infratores.map((i: any) => i.id));
-          const validList = list.filter(
-            (addr) => addr.infrator_id && currentValidIds.has(addr.infrator_id)
-          );
-          const { unique, duplicatesToDelete } = deduplicateAddresses(validList);
+      onEnderecosChange: (list, isFromServer) => {
+        if (!list) return;
+        if (list.length === 0 && (!isFromServer || db.enderecos_atuacao.length > 0)) return;
+        const currentValidIds = new Set(db.infratores.map((i: any) => i.id));
+        const validList = list.filter(
+          (addr) => addr.infrator_id && (currentValidIds.size === 0 || currentValidIds.has(addr.infrator_id))
+        );
+        const { unique, duplicatesToDelete } = deduplicateAddresses(validList);
+        if (unique.length > 0 || isFromServer) {
           db.enderecos_atuacao = unique;
-          if (duplicatesToDelete.length > 0) {
-            for (const dupId of duplicatesToDelete) {
-              removeEndereco(dupId).catch(() => null);
-            }
+        }
+        if (duplicatesToDelete.length > 0) {
+          for (const dupId of duplicatesToDelete) {
+            removeEndereco(dupId).catch(() => null);
           }
-          if (onDataChange) onDataChange();
         }
+        if (onDataChange) onDataChange();
       },
-      onOcorrenciasChange: (list) => {
-        if (list) {
-          db.ocorrencias_criminais = list;
-          if (onDataChange) onDataChange();
-        }
+      onOcorrenciasChange: (list, isFromServer) => {
+        if (!list) return;
+        if (list.length === 0 && (!isFromServer || db.ocorrencias_criminais.length > 0)) return;
+        db.ocorrencias_criminais = list;
+        if (onDataChange) onDataChange();
       },
-      onInfratorOcorrenciasChange: (list) => {
-        if (list) {
-          db.infrator_ocorrencia = list;
-          if (onDataChange) onDataChange();
-        }
+      onInfratorOcorrenciasChange: (list, isFromServer) => {
+        if (!list) return;
+        if (list.length === 0 && (!isFromServer || db.infrator_ocorrencia.length > 0)) return;
+        db.infrator_ocorrencia = list;
+        if (onDataChange) onDataChange();
       },
       onGangAreasChange: (list) => {
         if (list && list.length > 0) {
